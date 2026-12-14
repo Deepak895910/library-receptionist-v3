@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabase } from '@/lib/supabase';
-import { WA_COOKIE, verifyMessagingSession, parsePayload, sendCrm } from '@/lib/whatsapp-server';
+import { WA_COOKIE, verifyMessagingSession, parsePayload, sendCrm, isActiveLibrary } from '@/lib/whatsapp-server';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 90;
@@ -12,12 +12,15 @@ export async function POST(request: NextRequest) {
   if (raw.length > 4_000_000) return reply({error:'PDF too large'},413);
   let body; try { body = JSON.parse(raw); } catch { return reply({error:'Invalid request'},400); }
   const id = body?.libraryId;
-  if (!verifyMessagingSession(request.cookies.get(WA_COOKIE)?.value,id)) return reply({error:'Messaging login required'},401);
+  if (!verifyMessagingSession(request.cookies.get(WA_COOKIE)?.value,id)) return reply({error:'Library login required for WhatsApp'},401);
   const payload = parsePayload(body);
   if (!payload) return reply({error:'Invalid number, message or PDF'},400);
   const phone = payload.phone;
   const variants = [phone.slice(2),phone,'+'+phone];
   try {
+    const {data: library, error: libraryError} = await supabase.from('libraries').select('plan_status,expiry_date').eq('id',id).maybeSingle();
+    if (libraryError) return reply({error:'Library access check unavailable'},503);
+    if (!library || !isActiveLibrary(library)) return reply({error:'Library inactive or expired'},403);
     const results = await Promise.all(['students','inquiries'].map(table=>supabase.from(table).select('id').eq('library_id',id).in('phone',variants).limit(1)));
     if (!results.some(result=>!result.error && result.data && result.data.length > 0)) return reply({error:'Recipient not found in this library'},403);
     const requestId = typeof body.requestId === 'string' && /^[\w.:-]{1,128}$/.test(body.requestId) ? body.requestId : undefined;

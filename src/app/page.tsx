@@ -38,21 +38,23 @@ export default function LoginPage() {
 
     const cleanPhone = phone.replace(/\D/g, "").slice(-10);
 
-    const { data, error } = await supabase
-      .from("libraries")
-      .select("id, name, phone, password, plan_status, expiry_date")
-      .eq("phone", cleanPhone)
-      .maybeSingle();
-
-    if (error || !data) {
+    let data: { id: string };
+    try {
+      const response = await fetch('/api/whatsapp/session', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'X-Library-WA': '1' },
+        body: JSON.stringify({ phone: cleanPhone, password: libPassword }),
+      });
+      const result = await response.json();
+      if (!response.ok || result?.success !== true || typeof result?.libraryId !== 'string') {
+        setErrorMsg(result?.error || 'Library login failed. Please try again.');
+        setLoading(false);
+        return;
+      }
+      data = { id: result.libraryId };
+    } catch {
+      setErrorMsg('Library login server unavailable. Please try again.');
       setLoading(false);
-      setErrorMsg("Yeh phone number kisi registered library se match nahi hua.");
-      return;
-    }
-
-    if (data.password !== libPassword) {
-      setLoading(false);
-      setErrorMsg("Galat library password! Kripya dobara check karein.");
       return;
     }
 

@@ -2,34 +2,38 @@ import 'server-only';
 import { createHmac, timingSafeEqual, randomUUID } from 'node:crypto';
 
 export const WA_COOKIE = 'library_wa_session';
-const TTL = 8 * 60 * 60;
+const TTL = 24 * 60 * 60;
 const validId = (id: unknown): id is string => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(id);
 export function equalSecret(a: unknown, b: unknown) {
   if (typeof a !== 'string' || typeof b !== 'string' || !b) return false;
   const x = Buffer.from(a), y = Buffer.from(b);
   return x.length === y.length && timingSafeEqual(x, y);
 }
-export function libraryPassword(id: unknown): string | undefined {
-  if (!validId(id)) return;
-  if (id === process.env.WA_LIBRARY_ID && (process.env.WA_LIBRARY_PASSWORD?.length ?? 0) >= 24) return process.env.WA_LIBRARY_PASSWORD;
-  try {
-    const map = JSON.parse(process.env.WA_LIBRARY_ACCESS_JSON || '{}');
-    if (!map || typeof map !== 'object' || !Object.prototype.hasOwnProperty.call(map, id)) return;
-    const password = map[id];
-    if (typeof password === 'string' && password.length >= 24) return password;
-  } catch { /* fail closed */ }
+export function isMessagingLibrary(id: unknown): id is string {
+  if (!validId(id)) return false;
+  const allowed = [process.env.WA_LIBRARY_ID, ...(process.env.WA_LIBRARY_IDS || '').split(',')];
+  return allowed.some(value => value?.trim() === id);
+}
+export function isActiveLibrary(row: { plan_status?: string | null; expiry_date?: string | null }) {
+  if (row.plan_status !== 'active') return false;
+  if (!row.expiry_date) return true;
+  const today = new Intl.DateTimeFormat('en-CA', {timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
+  const get = (type: string) => today.find(part => part.type === type)?.value || '';
+  const date = `${get('year')}-${get('month')}-${get('day')}`;
+  const expiry = String(row.expiry_date).slice(0,10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(expiry) && expiry >= date;
 }
 function sign(value: string) {
   const key = process.env.WA_SESSION_SIGNING_KEY;
   if (!key || key.length < 32) throw Error('Messaging session signing key missing');
-  return createHmac('sha256', key).update('library-wa-v1:' + value).digest('base64url');
+  return createHmac('sha256', key).update('library-wa-owner-v2:' + value).digest('base64url');
 }
 export function createMessagingSession(id: string) {
   const body = Buffer.from(JSON.stringify({ id, exp: Math.floor(Date.now()/1000) + TTL })).toString('base64url');
   return `${body}.${sign(body)}`;
 }
 export function verifyMessagingSession(token: string | undefined, id: unknown) {
-  if (!token || !validId(id) || !libraryPassword(id) || token.length > 512) return false;
+  if (!token || !validId(id) || !isMessagingLibrary(id) || token.length > 512) return false;
   try {
     const [body, mac, extra] = token.split('.');
     if (extra || !equalSecret(mac, sign(body))) return false;

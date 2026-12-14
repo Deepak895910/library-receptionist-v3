@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
-import { sendCrm, normalizeIndianPhone, equalSecret, libraryPassword } from "@/lib/whatsapp-server";
+import { sendCrm, normalizeIndianPhone, equalSecret, isMessagingLibrary } from "@/lib/whatsapp-server";
 
 export const maxDuration = 250;
 export const dynamic = "force-dynamic";
@@ -76,7 +76,7 @@ export async function GET(request: NextRequest) {
     const isLive = searchParams.get("live") === "true";
     const isDryRun = !isLive;
     const targetLibraryId = searchParams.get("library_id") || process.env.WA_CRON_LIBRARY_ID || DEFAULT_TARGET_LIBRARY_ID;
-    if (!libraryPassword(targetLibraryId)) return NextResponse.json({success:false,error:"Library not configured for messaging"},{status:403});
+    if (!isMessagingLibrary(targetLibraryId)) return NextResponse.json({success:false,error:"Library not configured for messaging"},{status:403});
 
     const today = new Date();
     today.setHours(0, 0, 0, 0);
