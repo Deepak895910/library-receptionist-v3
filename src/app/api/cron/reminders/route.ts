@@ -1,10 +1,11 @@
-﻿import { NextRequest, NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
+import { sendCrm, normalizeIndianPhone, equalSecret, libraryPassword } from "@/lib/whatsapp-server";
 
 export const maxDuration = 250;
 export const dynamic = "force-dynamic";
 
-const WA_SERVER_URL = "https://whatsapp-crm-service.onrender.com/api/send-message?secret=89599301";
+export const runtime = "nodejs";
 
 // Safe Target Library (Apex Study Library)
 const DEFAULT_TARGET_LIBRARY_ID = "7d8786fc-c3c2-42d7-b920-e925d750c8c5";
@@ -58,26 +59,24 @@ function parseSafeDate(dateVal: any): Date | null {
   return null;
 }
 
-async function sendWhatsAppAlert(phone: any, message: string) {
-  try {
-    let clean = String(phone || "").replace(/\D/g, "").slice(-10);
-    if (clean.length === 10) clean = "91" + clean;
-    await fetch(WA_SERVER_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ phone: clean, message }),
-    });
-  } catch (err) {
-    console.error("WhatsApp dispatch error:", err);
-  }
+async function sendWhatsAppAlert(phone: unknown, message: string) {
+  const clean = normalizeIndianPhone(String(phone ?? ""));
+  if (!clean) return false;
+  const result = await sendCrm({phone:clean,message});
+  return result.ok;
 }
 
 export async function GET(request: NextRequest) {
+  const cronSecret = process.env.CRON_SECRET;
+  if (!cronSecret || cronSecret.length < 24 || !equalSecret(request.headers.get("authorization"), `Bearer ${cronSecret}`)) {
+    return NextResponse.json({success:false,error:"Unauthorized"},{status:401});
+  }
   try {
     const { searchParams } = new URL(request.url);
     const isLive = searchParams.get("live") === "true";
     const isDryRun = !isLive;
-    const targetLibraryId = searchParams.get("library_id") || DEFAULT_TARGET_LIBRARY_ID;
+    const targetLibraryId = searchParams.get("library_id") || process.env.WA_CRON_LIBRARY_ID || DEFAULT_TARGET_LIBRARY_ID;
+    if (!libraryPassword(targetLibraryId)) return NextResponse.json({success:false,error:"Library not configured for messaging"},{status:403});
 
     const today = new Date();
     today.setHours(0, 0, 0, 0);
@@ -102,13 +101,14 @@ export async function GET(request: NextRequest) {
       const offReport = `*⏸️ LIBRARY REMINDER STATUS*\n--------------------------------\n*लाइब्रेरी:* ${libName}\n*स्थिति:* Dashboard Three-Dot Toggle से Auto Reminders बंद (PAUSED) हैं।\n\nकोई मैसेज ट्रिगर नहीं किया गया।`;
       
       // Admin ko intimation bhej dein taaki pata rahe ki cron aaya tha par button OFF tha
-      await sendWhatsAppAlert(ADMIN_REPORT_PHONE, offReport);
+      const adminReportSent = isLive ? await sendWhatsAppAlert(ADMIN_REPORT_PHONE, offReport) : false;
 
       return NextResponse.json({
         success: true,
         message: "Auto reminders are switched OFF from admin three-dot menu.",
         auto_reminder_enabled: false,
         dispatchedCount: 0,
+        adminReportSent,
       });
     }
 
@@ -238,13 +238,20 @@ export async function GET(request: NextRequest) {
       }
 
       // LIVE MODE: Real dispatch to student
-      await sendWhatsAppAlert(student.phone, msg);
+      const submitted = await sendWhatsAppAlert(student.phone, msg);
+      if (!submitted) {
+        auditLogs.push({name:student.name,action:"NOT_CONFIRMED",type:reminderType});
+        reportDispatchedList.pop();
+        continue;
+      }
 
-      // Lock reminder for today
-      await (supabase as any)
+      // Lock reminder for today only after confirmed submission
+      const { error: lockError } = await (supabase as any)
         .from("students")
         .update({ last_reminder_date: todayStr })
         .eq("id", student.id);
+
+      if (lockError) auditLogs.push({name:student.name,action:"REMINDER_LOCK_FAILED",reason:"Check before rerunning"});
 
       // DB Log entry
       await (supabase as any)
@@ -286,13 +293,14 @@ export async function GET(request: NextRequest) {
 
     adminReportText += `\n--------------------------------\n_यह ऑटोमेटेड रिपोर्ट सिस्टम द्वारा 8959102057 पर प्रेषित की गई है।_`;
 
-    await sendWhatsAppAlert(ADMIN_REPORT_PHONE, adminReportText);
+    const adminReportSent = isLive ? await sendWhatsAppAlert(ADMIN_REPORT_PHONE, adminReportText) : false;
 
     return NextResponse.json({
       success: true,
       mode: isLive ? "LIVE" : "TESTING_DRY_RUN",
       auto_reminder_enabled: true,
-      adminReportSentTo: ADMIN_REPORT_PHONE,
+      adminReportSent,
+      adminReportSentTo: adminReportSent ? ADMIN_REPORT_PHONE : null,
       library: libName,
       totalStudentsChecked: students.length,
       dispatchedCount,
