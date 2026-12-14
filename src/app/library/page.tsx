@@ -4,6 +4,7 @@ import { useMemo, useState, useEffect, Suspense, useRef } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import jsPDF from "jspdf";
+import { sendLibraryWhatsApp as sendWhatsAppAlert, clearMessagingSession } from "@/lib/whatsapp-client";
 
 type Shift = "Morning" | "Evening" | "Full Day" | "Random";
 type Status = "Paid" | "Due Today" | "Overdue" | "Left";
@@ -99,39 +100,6 @@ type LibraryInfo = {
 };
 
 const SUPER_ADMIN_WHATSAPP = "919301530783";
-const WA_SERVER_URL = "https://whatsapp-crm-service.onrender.com/api/send-message?secret=89599301";
-
-async function sendWhatsAppAlert(
-  phone: string,
-  message: string,
-  fileBase64?: string,
-  fileType: "pdf" | "image" = "pdf",
-  fileName?: string
-): Promise<boolean> {
-  try {
-    let clean = phone.replace(/\D/g, "").slice(-10);
-    if (clean.length === 10) {
-      clean = "91" + clean;
-    }
-    const response = await fetch(WA_SERVER_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        phone: clean,
-        message,
-        fileBase64,
-        fileType,
-        fileName,
-      }),
-    });
-    if (!response.ok) throw new Error(`WhatsApp API error (${response.status})`);
-    return true;
-  } catch (err) {
-    console.error("WhatsApp dispatch error:", err);
-    return false;
-  }
-}
-
 function formatINR(amount: number) {
   return new Intl.NumberFormat("en-IN", {
     style: "currency",
@@ -712,8 +680,9 @@ function LibraryView() {
     return true;
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
     if (!confirm("Kya aap sach me logout karna chahte hain?")) return;
+    await clearMessagingSession();
     if (typeof window !== "undefined") {
       localStorage.removeItem("active_library_id");
       localStorage.removeItem("auth_token");
@@ -1381,7 +1350,7 @@ function LibraryView() {
         alert("WhatsApp message send nahi hua. API/server connection check karein.");
         return;
       }
-      showToast(`WhatsApp message ${whatsAppStudent.name} ke liye dispatch kar diya gaya.`);
+      showToast(`WhatsApp message ${whatsAppStudent.name} ke liye submit ho gaya. Delivery check karein.`);
       setWhatsAppStudent(null);
     } finally {
       setSendingWhatsAppMessage(false);
@@ -1580,21 +1549,16 @@ function LibraryView() {
     setBroadcastingInquiries(true);
     setBroadcastInquiryProgress({ current: 0, total: targets.length });
 
-    targets.forEach((lead, index) => {
-      setTimeout(() => {
-        sendWhatsAppAlert(lead.phone, inquiryBroadcastMsg);
+    let submitted = 0;
+    try {
+      for (const [index, lead] of targets.entries()) {
+        if (await sendWhatsAppAlert(lead.phone, inquiryBroadcastMsg)) submitted++;
         setBroadcastInquiryProgress({ current: index + 1, total: targets.length });
-
-        if (index === targets.length - 1) {
-          setTimeout(() => {
-            setBroadcastingInquiries(false);
-            setShowInquiryBroadcastModal(false);
-            setSelectedInquiryIds([]);
-            showToast(`✓ ${targets.length} inquiries ko automated message bhej diya gaya!`);
-          }, 800);
-        }
-      }, index * 1500);
-    });
+        if (index < targets.length - 1) await new Promise(resolve => setTimeout(resolve, 1500));
+      }
+      showToast(`${submitted}/${targets.length} WhatsApp submissions confirmed; check unconfirmed before retrying.`);
+      if (submitted === targets.length) { setShowInquiryBroadcastModal(false); setSelectedInquiryIds([]); }
+    } finally { setBroadcastingInquiries(false); }
   }
 
   // Automated Students Broadcast via Render API
@@ -1610,21 +1574,16 @@ function LibraryView() {
     setBroadcastingStudents(true);
     setBroadcastStudentProgress({ current: 0, total: targets.length });
 
-    targets.forEach((stu, index) => {
-      setTimeout(() => {
-        sendWhatsAppAlert(stu.phone, studentBroadcastMsg);
+    let submitted = 0;
+    try {
+      for (const [index, stu] of targets.entries()) {
+        if (await sendWhatsAppAlert(stu.phone, studentBroadcastMsg)) submitted++;
         setBroadcastStudentProgress({ current: index + 1, total: targets.length });
-
-        if (index === targets.length - 1) {
-          setTimeout(() => {
-            setBroadcastingStudents(false);
-            setShowStudentBroadcastModal(false);
-            setSelectedStudentIds([]);
-            showToast(`✓ ${targets.length} students ko personal broadcast deliver ho gaya!`);
-          }, 800);
-        }
-      }, index * 1500);
-    });
+        if (index < targets.length - 1) await new Promise(resolve => setTimeout(resolve, 1500));
+      }
+      showToast(`${submitted}/${targets.length} WhatsApp submissions confirmed; check unconfirmed before retrying.`);
+      if (submitted === targets.length) { setShowStudentBroadcastModal(false); setSelectedStudentIds([]); }
+    } finally { setBroadcastingStudents(false); }
   }
 
   async function handleAddExpense(e: React.FormEvent) {
@@ -1831,6 +1790,8 @@ function LibraryView() {
       return;
 
     setBulkProcessing(true);
+    let receiptSubmitted = 0;
+    const pendingReceipts: { phone: string; message: string }[] = [];
     try {
       const today = getLocalDateString();
       const studentsToUpdate = students.filter((s) => selectedStudentIds.includes(s.id));
@@ -1909,7 +1870,7 @@ function LibraryView() {
 
 धन्यवाद! संपर्क: +91 ${currentLib?.phone || "9301530783"}`;
 
-        sendWhatsAppAlert(s.phone, autoReceiptMsg);
+        pendingReceipts.push({ phone: s.phone, message: autoReceiptMsg });
       }
 
       if (ledgerInserts.length > 0) {
@@ -1924,7 +1885,10 @@ function LibraryView() {
       );
 
       setSelectedStudentIds([]);
-      showToast(`✓ ${studentsToUpdate.length} students paid! Receipts delivered on WhatsApp.`);
+      for (const receipt of pendingReceipts) {
+        if (await sendWhatsAppAlert(receipt.phone, receipt.message)) receiptSubmitted++;
+      }
+      showToast(`✓ ${studentsToUpdate.length} students paid! ${receiptSubmitted}/${studentsToUpdate.length} receipts submitted on WhatsApp.`);
     } catch (err: any) {
       alert("Bulk payment me error: " + (err.message || "Unknown error"));
     } finally {
@@ -1932,7 +1896,7 @@ function LibraryView() {
     }
   }
 
-  function handleBulkWhatsAppReminders() {
+  async function handleBulkWhatsAppReminders() {
     const selected = students.filter((s) => selectedStudentIds.includes(s.id));
     const today = getLocalDateString();
     const dueStudents = selected.filter((s) =>
@@ -1952,14 +1916,13 @@ function LibraryView() {
     )
       return;
 
-    dueStudents.forEach((student, index) => {
-      setTimeout(() => {
-        sendWhatsAppAlert(student.phone, reminderText(student));
-      }, index * 2000);
-    });
-
-    showToast(`${dueStudents.length} WhatsApp reminders dispatch ho gaye!`);
-    setSelectedStudentIds([]);
+    let submitted = 0;
+    for (const [index, student] of dueStudents.entries()) {
+      if (await sendWhatsAppAlert(student.phone, reminderText(student))) submitted++;
+      if (index < dueStudents.length - 1) await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+    showToast(`${submitted}/${dueStudents.length} reminders submitted; check unconfirmed before retrying.`);
+    if (submitted === dueStudents.length) setSelectedStudentIds([]);
   }
 
   async function handleSwapSeats() {
@@ -2269,7 +2232,7 @@ function LibraryView() {
     setCollectStudent(null);
     showToast(`✓ Payment jama ho gayi! Receipt generate ho rahi hai...`);
 
-    setTimeout(() => {
+    setTimeout(async () => {
       try {
         const generatedPdfBase64 = downloadReceiptPDF(
           currentLib?.name || "LIBRARY MANAGEMENT",
@@ -2308,7 +2271,8 @@ ${
 संपर्क: +91 ${currentLib?.phone || "9301530783"}`;
 
         const pdfName = `${targetStudent.name.replace(/\s+/g, "_")}_Fee_Slip.pdf`;
-        sendWhatsAppAlert(targetStudent.phone, receiptSlipCaption, generatedPdfBase64, "pdf", pdfName);
+        const sent = await sendWhatsAppAlert(targetStudent.phone, receiptSlipCaption, generatedPdfBase64, "pdf", pdfName);
+        showToast(sent ? "PDF receipt submitted on WhatsApp." : "Payment saved, but WhatsApp receipt not confirmed. Check before retrying.");
       } catch (pdfErr) {
         console.error("PDF / WA dispatch error:", pdfErr);
       }

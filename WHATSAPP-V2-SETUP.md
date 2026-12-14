@@ -1,0 +1,11 @@
+# Single-login WhatsApp patch (legacy library-saas)
+
+Apply on top of the WhatsApp V2 branch, not the separate Supabase Auth secure-v2 project. The ordinary Library mobile/password is checked by the server using the legacy libraries table, then an HttpOnly signed, library-bound WhatsApp cookie is issued for 24 hours for active, explicitly authorized libraries. Existing logged-in users must log out and back in once. No separate WhatsApp password prompt. Expired cookies require normal Library login again. Admin login and dashboard/fee design are unchanged by this incremental patch.
+
+Keep WA_CRM_URL, WA_SECRET, WA_LIBRARY_ID, WA_SESSION_SIGNING_KEY and CRON_SECRET, plus the existing NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY. WA_LIBRARY_PASSWORD is no longer read and may be removed after deployment succeeds. Optional WA_LIBRARY_IDS is a comma-separated explicit allowlist of additional authorized libraries. The old WA_LIBRARY_ACCESS_JSON password map is not used; migrate approved IDs explicitly if used. Keep secrets server-only. Rotate exposed secrets. No SQL changes or Render changes for this patch.
+
+Run npm run build with the correct local environment. Push to the existing whatsapp-v2-live preview branch. Redeploy and log out/in. Test owner login, authorized text/PDF, unauthorized library rejection, expired session, logout, and cron dry-run before merging. The cron still needs its bearer CRON_SECRET. No automatic retries of ambiguous delivery failures.
+
+Security limitation: the old app stores/reads plaintext owner credentials through its browser-accessible database and uses forgeable localStorage for the dashboard. This patch does NOT fix those underlying weaknesses, and cannot establish strong tenant isolation until real Supabase Auth and RLS are implemented. The messaging API does not trust localStorage alone; it checks a signed cookie, explicit allowlist, active plan, and recipient membership. Do not weaken RLS. The legacy anon client must already be permitted to read the same fields as the old login. Do not expose the CRM API secret or remove messaging authentication.
+
+This is a source patch, not a live-tested deployment. Public inquiry alerts remain disabled as in the previous V2 integration. No student/payment schema changes.
