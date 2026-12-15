@@ -7,8 +7,7 @@ export async function GET(r:NextRequest){try{
  const a=await actor(r);if(!a)return json({error:'Login required'},401);
  if(a.role!=='staff'||!a.library_id||!a.staff_id)return json({error:'Staff only'},403);
  const s=db(),lib=a.library_id,staff=a.staff_id;
- const member=await s.from('library_staff_v3').select('id').eq('id',staff).eq('library_id',lib).eq('active',true).maybeSingle();
- if(member.error)throw member.error;if(!member.data)return json({error:'Staff unavailable'},403);
+ // actor() already verifies active staff, current credentials and library on every request.
  // Keep row scope on the server: neither query parameters nor client storage determine identity.
  async function read(table:string,fields:string){const out:any[]=[];for(let start=0;;start+=500){const {data,error}=await s.from(table).select(fields).eq('library_id',lib).eq('staff_id',staff).order('id').range(start,start+499);if(error)throw error;out.push(...(data||[]));if(!data||data.length<500)return out;}}
  const [payments,admissions,handovers]=await Promise.all([

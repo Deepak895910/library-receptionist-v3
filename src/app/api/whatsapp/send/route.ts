@@ -23,8 +23,9 @@ export async function POST(request: NextRequest) {
   const variants = [phone.slice(2),phone,'+'+phone];
   try {
     const supabase = db();
-    const {data: library, error: libraryError} = await supabase.from('libraries').select('plan_status,expiry_date').eq('id',id).maybeSingle();
+    const {data: library, error: libraryError} = await supabase.from('libraries').select('plan_status,expiry_date,whatsapp_crm_enabled').eq('id',id).maybeSingle();
     if (libraryError) return reply({error:'Library access check unavailable'},503);
+    if(library?.whatsapp_crm_enabled!==true)return reply({error:'WhatsApp CRM is switched OFF'},403);
     if (!library || !isActiveLibrary(library)) return reply({error:'Library inactive or expired'},403);
     const results = await Promise.all(['students','inquiries'].map(table=>supabase.from(table).select('id').eq('library_id',id).in('phone',variants).limit(1)));
     if (!results.some(result=>!result.error && result.data && result.data.length > 0)) return reply({error:'Recipient not found in this library'},403);

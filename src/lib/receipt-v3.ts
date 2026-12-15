@@ -103,7 +103,6 @@ export function makeReceipt(
   doc.setFontSize(7.5);
   doc.setTextColor(100, 116, 139);
   if(detail?.discount)doc.text(`Discount: INR ${detail.discount}`,134,140,{align:"right"});
-  if(detail?.collectedBy)doc.text(`Collected by: ${detail.collectedBy.slice(0,55)}`,14,140);
   doc.text("* Fee once paid is non-refundable.", 14, 146);
   doc.text("* Maintain discipline inside library premises.", 14, 151);
   doc.text("* Seat change is strictly not allowed.", 14, 156);

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/staff-auth";
-import { sendCrm, normalizeIndianPhone, equalSecret, isMessagingLibrary } from "@/lib/whatsapp-server";
+import { sendCrm, normalizeIndianPhone, equalSecret, isMessagingLibrary, isActiveLibrary } from "@/lib/whatsapp-server";
 
 export const maxDuration = 250;
 export const dynamic = "force-dynamic";
@@ -59,7 +59,9 @@ function parseSafeDate(dateVal: any): Date | null {
   return null;
 }
 
-async function sendWhatsAppAlert(phone: unknown, message: string) {
+async function sendWhatsAppAlert(phone: unknown, message: string, libraryId: string) {
+  const {data,error}=await db().from("libraries").select("whatsapp_crm_enabled,auto_reminder_enabled,plan_status,expiry_date").eq("id",libraryId).maybeSingle();
+  if(error||!data||data.whatsapp_crm_enabled!==true||data.auto_reminder_enabled===false||!isActiveLibrary(data))return false;
   const clean = normalizeIndianPhone(String(phone ?? ""));
   if (!clean) return false;
   const result = await sendCrm({phone:clean,message});
@@ -86,7 +88,7 @@ export async function GET(request: NextRequest) {
     // 1. Fetch library profile along with auto_reminder_enabled setting
     const { data: libData, error: libErr } = await (supabase as any)
       .from("libraries")
-      .select("id, name, phone, auto_reminder_enabled")
+      .select("id, name, phone, auto_reminder_enabled,whatsapp_crm_enabled,plan_status,expiry_date")
       .eq("id", targetLibraryId)
       .single();
 
@@ -94,6 +96,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ success: false, error: "Library not found" }, { status: 404 });
     }
 
+    if(libData.whatsapp_crm_enabled!==true||!isActiveLibrary(libData)|| (isLive&&process.env.V3_LIVE_CRON_ENABLED!=="true"))return NextResponse.json({success:true,message:"CRM or live cron disabled",dispatchedCount:0});
     const libName = libData?.name || "Apex Study Library";
     const contact = libData?.phone || "9301530783";
 
@@ -102,7 +105,7 @@ export async function GET(request: NextRequest) {
       const offReport = `*⏸️ LIBRARY REMINDER STATUS*\n--------------------------------\n*लाइब्रेरी:* ${libName}\n*स्थिति:* Dashboard Three-Dot Toggle से Auto Reminders बंद (PAUSED) हैं।\n\nकोई मैसेज ट्रिगर नहीं किया गया।`;
       
       // Admin ko intimation bhej dein taaki pata rahe ki cron aaya tha par button OFF tha
-      const adminReportSent = isLive ? await sendWhatsAppAlert(ADMIN_REPORT_PHONE, offReport) : false;
+      const adminReportSent = isLive ? await sendWhatsAppAlert(ADMIN_REPORT_PHONE, offReport,targetLibraryId) : false;
 
       return NextResponse.json({
         success: true,
@@ -118,7 +121,7 @@ export async function GET(request: NextRequest) {
       .from("students")
       .select("*")
       .eq("library_id", targetLibraryId)
-      .neq("status", "left");
+      .neq("status", "left").neq("status","hold");
 
     if (studentErr || !students) {
       return NextResponse.json({ success: false, error: studentErr?.message });
@@ -243,7 +246,7 @@ export async function GET(request: NextRequest) {
       }
 
       // LIVE MODE: Real dispatch to student
-      const submitted = await sendWhatsAppAlert(student.phone, msg);
+      const submitted = await sendWhatsAppAlert(student.phone, msg,targetLibraryId);
       if (!submitted) {
         auditLogs.push({name:student.name,action:"NOT_CONFIRMED",type:reminderType});
         reportDispatchedList.pop();
@@ -298,7 +301,7 @@ export async function GET(request: NextRequest) {
 
     adminReportText += `\n--------------------------------\n_यह ऑटोमेटेड रिपोर्ट सिस्टम द्वारा 8959102057 पर प्रेषित की गई है।_`;
 
-    const adminReportSent = isLive ? await sendWhatsAppAlert(ADMIN_REPORT_PHONE, adminReportText) : false;
+    const adminReportSent = isLive ? await sendWhatsAppAlert(ADMIN_REPORT_PHONE, adminReportText,targetLibraryId) : false;
 
     return NextResponse.json({
       success: true,

@@ -1,15 +1,17 @@
 "use client";
+import {privateMutation,cacheGeneration,readPrivateMemory,writePrivateMemory,clearPrivateMemory} from "@/lib/private-memory-cache";
 
 import { useMemo, useState, useEffect, Suspense, useRef } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
+import {usePrivateIdentity} from "@/components/private-session-gate";
 import StaffCollectionCard from "@/components/staff-collection-card";
 import {makeReceipt} from "@/lib/receipt-v3";
 import { sendLibraryWhatsApp as sendWhatsAppAlert, clearMessagingSession } from "@/lib/whatsapp-client";
 
 type Shift = "Morning" | "Evening" | "Full Day" | "Random";
-type Status = "Paid" | "Due Today" | "Overdue" | "Left";
-type Filter = "all" | "due" | "overdue" | "paid" | "left" | "custom";
+type Status = "Paid" | "Due Today" | "Overdue" | "Left" | "On Hold";
+type Filter = "all" | "due" | "overdue" | "paid" | "left" | "hold" | "custom";
 type PaymentMode = "Cash" | "UPI/Online" | "Cash + Online";
 type DashboardTab = "students" | "seats" | "inquiries" | "feedbacks" | "payments";
 type PaymentDatePreset = "today" | "yesterday" | "this_week" | "last_week" | "this_month" | "last_month" | "this_year" | "last_year" | "all_time" | "custom";
@@ -73,6 +75,7 @@ type PaymentRecord = {
   remaining_due?: number | null;
   staff_request_id?: string | null;
   collected_by?: string | null;
+  collector_kind?: string | null;
   amount_paid: number;
   months_count: number;
   payment_mode: string;
@@ -104,6 +107,7 @@ type LibraryInfo = {
   seats_config?: string;
   logo_url?: string;
   auto_reminder_enabled?: boolean;
+  whatsapp_crm_enabled?: boolean;
 };
 
 const SUPER_ADMIN_WHATSAPP = "919301530783";
@@ -136,6 +140,7 @@ function shiftBadge(shift: Shift) {
 function statusBadge(status: Status) {
   if (status === "Paid") return "bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold";
   if (status === "Overdue") return "bg-rose-100 text-rose-800 border border-rose-300 font-bold";
+  if (status === "On Hold") return "bg-amber-100 text-amber-900 border border-amber-300 font-bold";
   if (status === "Left") return "bg-slate-100 text-slate-600 border border-slate-300 font-bold";
   return "bg-amber-100 text-amber-800 border border-amber-300 font-bold";
 }
@@ -301,14 +306,17 @@ function LibraryView() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const libId = searchParams.get("id");
+  const identity=usePrivateIdentity();
+  const verifiedRole=identity?.role;const verifiedLibraryId=identity?.libraryId;
 
   const [activeTab, setActiveTab] = useState<DashboardTab>("students");
   const [role,setRole]=useState<"owner"|"staff">("owner");
   const [staffPending,setStaffPending]=useState<string[]>([]);
   const [staffPermissions,setStaffPermissions]=useState<{students?:boolean;collect?:boolean;admission?:boolean;photo?:boolean;discount?:boolean}>({});
   const isStaff=role==="staff";
-  const canCollect=!isStaff||staffPermissions.collect===true;
-  const canAdmit=!isStaff||staffPermissions.admission===true;
+  const [snapshotVisible,setSnapshotVisible]=useState(false);
+  const canCollect=!isStaff||(!snapshotVisible&&staffPermissions.collect===true);
+  const canAdmit=!isStaff||(!snapshotVisible&&staffPermissions.admission===true);
   const [isAuthorized, setIsAuthorized] = useState<boolean | null>(null);
   const [isOnline, setIsOnline] = useState<boolean>(true);
   const [currentLib, setCurrentLib] = useState<LibraryInfo | null>(null);
@@ -328,7 +336,7 @@ function LibraryView() {
   const [admissionDiscount,setAdmissionDiscount]=useState("0");
   const [admissionDiscountReason,setAdmissionDiscountReason]=useState("");
   const [reservedAdmissions,setReservedAdmissions]=useState<{seat_no:string;shift:string}[]>([]);
-  useEffect(()=>{if(!isAuthorized)return;let active=true;const load=async()=>{try{const r=await fetch('/api/admissions?reserved=1',{cache:'no-store'});if(r.ok){const v=await r.json();if(active)setReservedAdmissions(v.reserved||[]);}}catch{}};void load();const timer=setInterval(load,30000);return()=>{active=false;clearInterval(timer);};},[isAuthorized]);
+  useEffect(()=>{if(!isAuthorized)return;let active=true,busy=false;const load=async()=>{if(!active||busy||document.visibilityState==='hidden')return;busy=true;try{const r=await fetch('/api/admissions?reserved=1',{cache:'no-store'});if(r.ok){const v=await r.json();if(active)setReservedAdmissions(v.reserved||[]);}}catch{}finally{busy=false;}};void load();const timer=setInterval(load,30000);return()=>{active=false;clearInterval(timer);};},[isAuthorized]);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [formError, setFormError] = useState("");
@@ -351,7 +359,7 @@ function LibraryView() {
   // Top Menu Dropdown State
   const [showTopMenu, setShowTopMenu] = useState(false);
   const [pendingApprovals,setPendingApprovals]=useState(0);
-  useEffect(()=>{if(!isAuthorized||isStaff)return;let alive=true;const refresh=()=>fetch("/api/staff?summary=1",{cache:"no-store"}).then(r=>r.ok?r.json():null).then(v=>{if(alive&&v)setPendingApprovals(Number(v.pending)||0);}).catch(()=>{});refresh();const timer=setInterval(refresh,30000);return()=>{alive=false;clearInterval(timer);};},[isAuthorized,isStaff]);
+  useEffect(()=>{if(!isAuthorized||isStaff)return;let alive=true;const refresh=()=>fetch("/api/staff?summary=1",{cache:"no-store"}).then(r=>r.ok?r.json():null).then(v=>{if(alive&&v)setPendingApprovals(Number(v.pending)||0);}).catch(()=>{});refresh();const timer=setInterval(refresh,30000);window.addEventListener("v3-request-changed",refresh);return()=>{alive=false;clearInterval(timer);window.removeEventListener("v3-request-changed",refresh);};},[isAuthorized,isStaff]);
   const menuRef = useRef<HTMLDivElement>(null);
 
   const [showQrModal, setShowQrModal] = useState(false);
@@ -372,6 +380,8 @@ function LibraryView() {
   const [seatConfigInput, setSeatConfigInput] = useState("A1-A25, B1-B25");
   const [showVacantModal, setShowVacantModal] = useState(false);
   const [seatShiftView, setSeatShiftView] = useState<Shift | "All">("Morning");
+  useEffect(()=>{try{const x=localStorage.getItem('v3-ui-seat-shift');if(x&&['Morning','Evening','Full Day','Random','All'].includes(x))setSeatShiftView(x as Shift|'All');}catch{}},[]);
+  useEffect(()=>{try{localStorage.setItem('v3-ui-seat-shift',seatShiftView);}catch{}},[seatShiftView]);
   const [vacantShiftFilter, setVacantShiftFilter] = useState<Shift | "All">("All");
 
   // Multi-select for students
@@ -432,6 +442,11 @@ function LibraryView() {
   const [paymentCustomFrom, setPaymentCustomFrom] = useState("");
   const [paymentCustomTo, setPaymentCustomTo] = useState("");
   const [paymentModeFilter, setPaymentModeFilter] = useState<PaymentModeFilter>("all");
+  const [collectorFilter,setCollectorFilter]=useState('all');
+  const [collectors,setCollectors]=useState<{id:string;name:string;active:boolean}[]>([]);
+  useEffect(()=>{if(!isAuthorized||isStaff||activeTab!=='payments')return;let live=true;fetch('/api/v3-tools?view=collectors',{cache:'no-store'}).then(async r=>{if(!r.ok)throw Error();return r.json();}).then(v=>{if(live)setCollectors(v.members||[]);}).catch(()=>{});return()=>{live=false;};},[isAuthorized,isStaff,activeTab]);
+  const collectorKey=(p:PaymentRecord)=>p.collected_by||((p.collector_kind==='owner'||p.staff_request_id)?'owner':'legacy');
+  const collectorName=(p:PaymentRecord)=>{const key=collectorKey(p);return key==='owner'?'Owner':key==='legacy'?'Legacy / Unknown':collectors.find(x=>x.id===key)?.name||'Former staff ('+key.slice(0,8)+')';};
 
   // Expenses Modal (Managed via Top-right menu)
   const [showExpenseListModal, setShowExpenseListModal] = useState(false);
@@ -593,7 +608,7 @@ function LibraryView() {
   const handleLogout = async () => {
     if (!confirm("Kya aap sach me logout karna chahte hain?")) return;
     await clearMessagingSession();
-    try {const r=await fetch("/api/app-auth",{method:"POST",headers:{"Content-Type":"application/json","x-library-app":"1"},body:JSON.stringify({logout:true})});if(!r.ok)throw Error();}catch{alert("Logout could not be confirmed. Reconnect and try again.");return;}
+    try {const r=await privateMutation("/api/app-auth",{method:"POST",headers:{"Content-Type":"application/json","x-library-app":"1"},body:JSON.stringify({logout:true})});if(!r.ok)throw Error();}catch{alert("Logout could not be confirmed. Reconnect and try again.");return;}
     if (typeof window !== "undefined") {
       localStorage.removeItem("active_library_id");
       localStorage.removeItem("auth_token");
@@ -601,14 +616,17 @@ function LibraryView() {
       sessionStorage.clear();
       document.cookie = "active_library_id=; path=/; max-age=0;";
     }
+    clearPrivateMemory();
     window.location.replace("/");
   };
 
   useEffect(() => {
     if (typeof window === "undefined") return;
 
-    fetch('/api/app-auth',{cache:'no-store'}).then(async r=>{if(r.status===401||r.status===403){router.replace('/');return;}if(!r.ok)return;const {actor}=await r.json();if(!['owner','staff'].includes(actor.role)){router.replace('/');return;}setRole(actor.role);localStorage.setItem('active_library_id',actor.library_id);if(libId!==actor.library_id){router.replace('/library?id='+actor.library_id);return;}setIsAuthorized(true);}).catch(()=>{});
-  }, [libId, router]);
+    if((verifiedRole!=='owner'&&verifiedRole!=='staff')||!verifiedLibraryId){router.replace('/');return;}
+    setRole(verifiedRole);localStorage.setItem('active_library_id',verifiedLibraryId);
+    if(libId!==verifiedLibraryId){setIsAuthorized(null);router.replace('/library?id='+verifiedLibraryId);return;}setIsAuthorized(true);
+  }, [libId, router,verifiedRole,verifiedLibraryId]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -675,32 +693,9 @@ function LibraryView() {
     historyStudent,
   ]);
 
-  const loadData = async () => {
-    const targetId = libId || (typeof window !== "undefined" ? localStorage.getItem("active_library_id") : null);
-    if (!targetId) return;
-
-    const cached = false;
-    for(const k of Object.keys(localStorage))if(k.startsWith('lib_full_cache_'))localStorage.removeItem(k);
-    const timeoutPromise = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error("Network timeout")), 20000)
-    );
-
-    try {
-      const staffData = isStaff ? await fetch("/api/staff-dashboard",{cache:"no-store"}).then(async r=>{const v=await r.json();if(!r.ok)throw Error(v.error);return v;}) : null;
+  const dashboardLoadSequence=useRef(0);
+  const applyDashboardData=(libData:any,stuData:any,staffData:any,fetchPhotos:boolean,seq:number)=>{
       if(staffData){setStaffPermissions(staffData.permissions);setStaffPending(staffData.pending||[]);}
-      const fetchLib = supabase
-        .from("libraries")
-        .select("*")
-        .eq("id", targetId)
-        .maybeSingle();
-
-      const { data: libData, error: libErr }: any = staffData ? {data:staffData.library,error:null} : await Promise.race([fetchLib, timeoutPromise]);
-
-      if (libErr || !libData) {
-        if (!cached) router.replace("/");
-        return;
-      }
-
       const selected = libData as LibraryInfo;
       setCurrentLib(selected);
 
@@ -716,18 +711,10 @@ function LibraryView() {
       if (selected.plan_status === "inactive" || isDateExpired) {
         setIsLibraryActive(false);
         setLoading(false);
-        return;
+        return false;
       }
 
       setIsLibraryActive(true);
-
-      const fetchStudents = supabase
-        .from("students")
-        .select("*")
-        .eq("library_id", selected.id)
-        .order("created_at", { ascending: false });
-
-      const { data: stuData }: any = staffData ? {data:staffData.students} : await Promise.race([fetchStudents, timeoutPromise]);
 
       let formattedStudents: Student[] = [];
       if (stuData) {
@@ -752,7 +739,7 @@ function LibraryView() {
             lastPaymentDate: lastPayment,
             lastPaymentMode: item.last_payment_mode || "Cash",
             dueDate: item.due_date || dueDateText,
-            status: balance > 0 ? "Due Today" : status,
+            status: item.status === "hold" ? "On Hold" : item.status === "left" ? "Left" : balance > 0 ? "Due Today" : status,
             pendingMonths: pendingMonths,
             balanceDue: balance,
             photoPath: item.photo_path || null,
@@ -761,57 +748,65 @@ function LibraryView() {
           };
         });
         // Private bucket: generate temporary URLs for the student list/profile.
-        const withPhotos = await Promise.all(formattedStudents.map(async (student) => {
-          if (!student.photoPath||isStaff) return student;
-          const { data } = await supabase.storage.from("student-photos").createSignedUrl(student.photoPath, 3600);
-          return { ...student, photoUrl: data?.signedUrl || null };
-        }));
-        formattedStudents = withPhotos;
         setStudents(formattedStudents);
+        if(fetchPhotos&&isStaff&&staffData?.permissions?.photo&&formattedStudents.some(x=>x.photoPath)){void fetch('/api/staff-dashboard?photos=1',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(v=>{if(!v||seq!==dashboardLoadSequence.current)return;const map=new Map<string,{id:string;path:string;url:string|null}>((v.photos||[]).map((x:any)=>[x.id,x]));setStudents(prev=>prev.map(x=>{const photo=map.get(x.id);return photo&&photo.path===x.photoPath?{...x,photoUrl:photo.url}:x;}));}).catch(()=>{});}
+        if(fetchPhotos&&!isStaff){void Promise.all(formattedStudents.filter(x=>x.photoPath).map(async student=>{
+          try{const {data}=await supabase.storage.from('student-photos').createSignedUrl(student.photoPath!,3600);return {id:student.id,path:student.photoPath,url:data?.signedUrl||null};}catch{return {id:student.id,path:student.photoPath,url:null};}
+        })).then(results=>{if(seq!==dashboardLoadSequence.current)return;const map=new Map(results.map(x=>[x.id,x]));setStudents(prev=>prev.map(x=>{const v=map.get(x.id);return v&&v.path===x.photoPath?{...x,photoUrl:v.url}:x;}));});}
+
       }
 
-      if(isStaff){setInquiries([]);setExpenses([]);setFeedbacks([]);return;}
-      const { data: inqData } = await supabase
-        .from("inquiries")
-        .select("*")
-        .eq("library_id", selected.id)
-        .order("created_at", { ascending: false });
+      if(isStaff){setInquiries([]);setExpenses([]);setFeedbacks([]);}
+      return true;
+  };
+  const loadData = async () => {
+    const targetId=verifiedLibraryId;
+    if(!targetId||targetId!==libId)return;
+    const seq=++dashboardLoadSequence.current;
+    const started=cacheGeneration();const scope=identity?.cacheScope;
+    for(const k of Object.keys(localStorage))if(k.startsWith('lib_full_cache_'))localStorage.removeItem(k);
+    let timeout:ReturnType<typeof setTimeout>|undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {timeout=setTimeout(() => reject(new Error('Network timeout')),20000);});
+    try {
+      if(isStaff){
+        const staffData=await Promise.race([fetch('/api/staff-dashboard',{cache:'no-store'}).then(async r=>{const v=await r.json();if(!r.ok)throw Error(v.error);return v;}),timeoutPromise]);
+        if(seq!==dashboardLoadSequence.current)return;
+        writePrivateMemory(scope,'student-dashboard',staffData,started);
+        applyDashboardData(staffData.library,staffData.students,staffData,true,seq);setSnapshotVisible(false);return;
+      }
+      // Owner keeps authoritative data reads. Independent queries can run in parallel.
+      const [libResult,studentResult]=await Promise.race([Promise.all([
+        supabase.from('libraries').select('*').eq('id',targetId).maybeSingle(),
+        supabase.from('students').select('*').eq('library_id',targetId).order('created_at',{ascending:false})
+      ]),timeoutPromise]);
+      if(seq!==dashboardLoadSequence.current)return;
+      if(libResult.error||!libResult.data){router.replace('/');return;}
+      if(studentResult.error)throw studentResult.error;
+      const selected=libResult.data as LibraryInfo;
+      if(!applyDashboardData(selected,studentResult.data,null,true,seq))return;
+      const [inq,exp,fb]=await Promise.all([
+        supabase.from('inquiries').select('*').eq('library_id',selected.id).order('created_at',{ascending:false}),
+        supabase.from('library_expenses').select('*').eq('library_id',selected.id).order('expense_date',{ascending:false}),
+        supabase.from('library_feedbacks').select('*').eq('library_id',selected.id).order('created_at',{ascending:false})]);
+      if(seq!==dashboardLoadSequence.current)return;
+      setInquiries((inq.data as Inquiry[])||[]);setExpenses((exp.data as ExpenseRecord[])||[]);setFeedbacks((fb.data as FeedbackItem[])||[]);
 
-      const finalInquiries = (inqData as Inquiry[]) || [];
-      setInquiries(finalInquiries);
-
-      const { data: expData } = await supabase
-        .from("library_expenses")
-        .select("*")
-        .eq("library_id", selected.id)
-        .order("expense_date", { ascending: false });
-
-      const finalExpenses = (expData as ExpenseRecord[]) || [];
-      setExpenses(finalExpenses);
-
-      const { data: fbData } = await supabase
-        .from("library_feedbacks")
-        .select("*")
-        .eq("library_id", selected.id)
-        .order("created_at", { ascending: false });
-
-      const finalFeedbacks = (fbData as FeedbackItem[]) || [];
-      setFeedbacks(finalFeedbacks);
-
-    } catch (err) {
-      console.warn("Library data load failed:", err);
-      if(isStaff){setStudents([]);setIsAuthorized(null);router.replace("/");}
-    } finally {
-      setLoading(false);
-    }
+    }catch(err){
+      if(seq!==dashboardLoadSequence.current)return;
+      console.warn('Library data load failed:',err);clearPrivateMemory();
+      if(isStaff){setStudents([]);setStaffPending([]);setStaffPermissions({});setSnapshotVisible(false);setIsAuthorized(null);router.replace('/');}
+    }finally{if(timeout!==undefined)clearTimeout(timeout);if(seq===dashboardLoadSequence.current)setLoading(false);}
   };
 
   useEffect(() => {
     if (isAuthorized) {
-      loadData();
+      void loadData();
     }
-  }, [isAuthorized, libId, role]);
+    return()=>{dashboardLoadSequence.current++;};
+  }, [isAuthorized, libId, role,identity?.cacheScope]);
 
+  useEffect(()=>{if(!isAuthorized||!isStaff||!loading||!identity?.cacheReady)return;const snapshot=readPrivateMemory<any>(identity.cacheScope,'student-dashboard');if(snapshot){setSnapshotVisible(true);applyDashboardData(snapshot.library,snapshot.students,snapshot,false,dashboardLoadSequence.current);setLoading(false);}},[isAuthorized,isStaff,loading,identity?.cacheReady,identity?.cacheScope]);
+  useEffect(()=>{if(!isAuthorized)return;const refresh=()=>{void loadData();window.dispatchEvent(new Event('staff-collection-changed'));};window.addEventListener('v3-request-changed',refresh);return()=>window.removeEventListener('v3-request-changed',refresh);},[isAuthorized,libId,role]);
   const paymentDateBounds = useMemo(
     () => getPaymentDateBounds(paymentDatePreset, paymentCustomFrom, paymentCustomTo),
     [paymentDatePreset, paymentCustomFrom, paymentCustomTo]
@@ -864,11 +859,12 @@ function LibraryView() {
 
   const visibleLedgerPayments = useMemo(() => {
     return ledgerPayments.filter((payment) => {
+      if(collectorFilter!=="all"&&collectorKey(payment)!==collectorFilter)return false;
       if (paymentModeFilter === "cash") return cashPart(payment)>0;
       if (paymentModeFilter === "online") return onlinePart(payment)>0;
       return true;
     });
-  }, [ledgerPayments, paymentModeFilter]);
+  }, [ledgerPayments, paymentModeFilter,collectorFilter]);
 
   const paymentCollectionTotals = useMemo(() => {
     return visibleLedgerPayments.reduce(
@@ -886,12 +882,13 @@ function LibraryView() {
       return;
     }
     const csvCell = (value: unknown) => {
-      const text = String(value ?? "");
+      const raw = String(value ?? "");
+      const text = /^[=+@\-\t\r]/.test(raw) ? "'"+raw : raw;
       return `"${text.replace(/"/g, '""')}"`;
     };
     const headers = [
       "Payment Date", "Student Name", "Seat Number", "Amount Paid",
-      "Payment Mode", "Months Count", "Paid Until Date", "Cash", "Online", "Remaining Due", "Collected By Staff ID",
+      "Payment Mode", "Months Count", "Paid Until Date", "Cash", "Online", "Remaining Due", "Collected By",
     ];
     const rows = visibleLedgerPayments.map((payment) => [
       payment.payment_date,
@@ -900,7 +897,7 @@ function LibraryView() {
       Number(payment.amount_paid) || 0,
       paymentLabel(payment) || "Unknown",
       Number(payment.months_count) || 0,
-      payment.paid_until_date || "", cashPart(payment),onlinePart(payment),payment.remaining_due??"",payment.collected_by||"",
+      payment.paid_until_date || "", cashPart(payment),onlinePart(payment),payment.remaining_due??"",collectorName(payment),
     ]);
     const totalRows = [
       ["Cash Total", "", "", paymentCollectionTotals.cash, "", "", ""],
@@ -964,7 +961,8 @@ function LibraryView() {
     }
   }
 
-  const activeStudents = useMemo(() => students.filter((s) => s.status !== "Left"), [students]);
+  const activeStudents = useMemo(() => students.filter((s) => s.status !== "Left" && s.status !== "On Hold"), [students]);
+  const heldStudents = useMemo(() => students.filter(s=>s.status === "On Hold"),[students]);
   const leftStudents = useMemo(() => students.filter((s) => s.status === "Left"), [students]);
 
   const randomStudentsCount = activeStudents.filter(
@@ -1028,6 +1026,7 @@ function LibraryView() {
     { id: "due", label: `Due Today (${dueToday.length})` },
     { id: "overdue", label: `Overdue (${overdue.length})` },
     { id: "paid", label: `Paid (${paid.length})` },
+    { id: "hold", label: `On Hold (${heldStudents.length})` },
     { id: "left", label: `Left (${leftStudents.length})` },
   ];
 
@@ -1041,7 +1040,7 @@ function LibraryView() {
             ? paid
             : filter === "left"
               ? leftStudents
-              : activeStudents;
+              : filter === "hold" ? heldStudents : activeStudents;
 
     if (customFilterShift !== "All") {
       baseList = baseList.filter((s) => s.shift === customFilterShift);
@@ -1071,7 +1070,7 @@ function LibraryView() {
     activeStudents,
     dueToday,
     filter,
-    leftStudents,
+    leftStudents,heldStudents,
     overdue,
     paid,
     customFilterShift,
@@ -1568,6 +1567,7 @@ function LibraryView() {
   }
 
   function handleOpenEdit(student: Student) {
+    if(student.status === "On Hold"){router.push("/staff?tab=holds");return;}
     if(isStaff)return;
     setStudentPhotoFile(null);
     setRemoveStudentPhoto(false);
@@ -1588,6 +1588,7 @@ function LibraryView() {
   }
 
   async function handleMarkLeft(student: Student) {
+    if(student.status === "On Hold"){router.push("/staff?tab=holds");return;}
     if(isStaff)return;
     if (!checkOnlineStatus()) return;
     if (
@@ -1840,6 +1841,7 @@ function LibraryView() {
   }
 
   function handleOpenCollect(student: Student) {
+    if(student.status === "On Hold"){router.push("/staff?tab=holds");return;}
     if(!canCollect)return;
     if(isStaff&&staffPending.includes(student.id)){showToast("Payment already pending owner approval");return;}
     paymentRequestId.current=crypto.randomUUID();
@@ -1860,6 +1862,7 @@ function LibraryView() {
   }
 
   function handleOpenExtend(student: Student) {
+    if(student.status === "On Hold"){router.push("/staff?tab=holds");return;}
     if(isStaff)return;
     setExtendStudent(student);
     setExtendDays(15);
@@ -2005,7 +2008,7 @@ function LibraryView() {
     e.preventDefault();if(!canCollect||!collectStudent||!currentLib||savingFee||!checkOnlineStatus())return;
     const student=collectStudent;const lib=currentLib;const mode=paymentMode;const cash=mode==='Cash + Online'?Number(mixedCash):mode==='Cash'?Number(customAmount):0;const online=mode==='Cash + Online'?Number(mixedOnline):mode==='UPI/Online'?Number(customAmount):0;
     if(!Number.isFinite(cash)||!Number.isFinite(online)||cash<0||online<0||cash+online<=0||(mode==='Cash + Online'&&(cash<=0||online<=0))){alert('Enter valid payment amounts');return;}
-    setSavingFee(true);try{const r=await fetch('/api/staff',{method:'POST',headers:{'Content-Type':'application/json','x-library-app':'1'},body:JSON.stringify({action:'payment',id:paymentRequestId.current||crypto.randomUUID(),student:student.id,cash,online,months:durationMode==='months'?collectMonths:1,days:durationMode==='days'?customDaysCount:0,date:collectCustomDate,discount:!isStaff&&isFullSettlement,discountAmount:Number(discountAmount||0),discountReason})});const data=await r.json();if(!r.ok)throw Error(data.error);const row=data.payment;setCollectStudent(null);await loadData();if(isStaff){showToast("Payment submitted for owner approval. No receipt issued yet.");return;}const paidUntil=Number(row.remaining_due)===0?row.target_date:student.lastPaidDate;downloadReceiptPDF(lib.name,lib.owner_name,lib.phone,student,cash+online,durationMode==='days'?`${customDaysCount} Days`:`${collectMonths} Month(s)`,mode,collectCustomDate,paidUntil||undefined,{cash,online,due:Number(row.remaining_due),discount:Number(row.discount_amount||0),receiptNo:'LIB-'+row.id.slice(0,8),collectedBy:row.staff_name});showToast('Payment saved. WhatsApp: '+row.receipt_status);}catch(err){alert((err instanceof Error?err.message:'Payment failed')+'. Check history before retrying.');}finally{setSavingFee(false);}
+    setSavingFee(true);try{const r=await privateMutation('/api/staff',{method:'POST',headers:{'Content-Type':'application/json','x-library-app':'1'},body:JSON.stringify({action:'payment',id:paymentRequestId.current||crypto.randomUUID(),student:student.id,cash,online,months:durationMode==='months'?collectMonths:1,days:durationMode==='days'?customDaysCount:0,date:collectCustomDate,discount:!isStaff&&isFullSettlement,discountAmount:Number(discountAmount||0),discountReason})});const data=await r.json();if(!r.ok)throw Error(data.error);const row=data.payment;setCollectStudent(null);if(isStaff){setStaffPending(prev=>prev.includes(student.id)?prev:[...prev,student.id]);showToast("Payment submitted for owner approval. No receipt issued yet.");window.dispatchEvent(new Event("staff-collection-changed"));return;}await loadData();const paidUntil=Number(row.remaining_due)===0?row.target_date:student.lastPaidDate;downloadReceiptPDF(lib.name,lib.owner_name,lib.phone,student,cash+online,durationMode==='days'?`${customDaysCount} Days`:`${collectMonths} Month(s)`,mode,collectCustomDate,paidUntil||undefined,{cash,online,due:Number(row.remaining_due),discount:Number(row.discount_amount||0),receiptNo:'LIB-'+row.id.slice(0,8)});showToast('Payment saved. WhatsApp: '+row.receipt_status);}catch(err){alert((err instanceof Error?err.message:'Payment failed')+'. Check history before retrying.');}finally{setSavingFee(false);}
   }
 
   async function handleSaveSeatConfiguration() {
@@ -2130,7 +2133,7 @@ function LibraryView() {
         if(cash+online>0&&!canCollect)throw Error("Collection permission required");
         if(discount>0&&(!staffPermissions.discount||!admissionDiscountReason.trim()))throw Error("Discount permission and reason required");
         let photo:string|null=null; if(studentPhotoFile){if(!staffPermissions.photo)throw Error("Photo permission required");const file=await compressStudentPhoto(studentPhotoFile);const bytes=new Uint8Array(await file.arrayBuffer());let binary="";for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));photo=btoa(binary);}
-        const r=await fetch("/api/admissions",{method:"POST",headers:{"Content-Type":"application/json","x-library-app":"1"},body:JSON.stringify({action:"submit",name:form.name.trim(),phone:cleanPhone,gender:form.gender,seat:seatNo,shift:form.shift,fee:Number(form.monthlyFee),joining:form.joiningDate,photo,cash,online,discount,discountReason:admissionDiscountReason})});const v=await r.json();if(!r.ok)throw Error(v.error);setShowModal(false);showToast("Admission and initial payment submitted for one owner approval. No receipt until approved.");setReservedAdmissions(prev=>seatNo!=="FLOATING"&&seatNo!=="WAITING"&&seatNo!=="HOLD"&&form.shift!=="Random"?[...prev,{seat_no:seatNo,shift:form.shift}]:prev);return;
+        const r=await privateMutation("/api/admissions",{method:"POST",headers:{"Content-Type":"application/json","x-library-app":"1"},body:JSON.stringify({action:"submit",name:form.name.trim(),phone:cleanPhone,gender:form.gender,seat:seatNo,shift:form.shift,fee:Number(form.monthlyFee),joining:form.joiningDate,photo,cash,online,discount,discountReason:admissionDiscountReason})});const v=await r.json();if(!r.ok)throw Error(v.error);setShowModal(false);window.dispatchEvent(new Event("staff-collection-changed"));showToast("Admission and initial payment submitted for one owner approval. No receipt until approved.");setReservedAdmissions(prev=>seatNo!=="FLOATING"&&seatNo!=="WAITING"&&seatNo!=="HOLD"&&form.shift!=="Random"?[...prev,{seat_no:seatNo,shift:form.shift}]:prev);return;
       }
       const compressedPhoto = studentPhotoFile ? await compressStudentPhoto(studentPhotoFile) : null;
 
@@ -2562,6 +2565,7 @@ function LibraryView() {
                   <button type="button" onClick={() => openManager("notes")} className="w-full flex items-center gap-2.5 px-3 py-2 text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 rounded-xl transition text-left font-bold"><span>📝</span><span>Notes Management</span></button>
                   <button type="button" onClick={() => openManager("lockers")} className="w-full flex items-center gap-2.5 px-3 py-2 text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 rounded-xl transition text-left font-bold"><span>🔐</span><span>Locker Management</span></button>
 
+                  <button type="button" className="w-full flex items-center justify-between rounded-xl px-3 py-2 font-bold text-slate-700 hover:bg-indigo-50" onClick={async()=>{const enabled=!currentLib?.whatsapp_crm_enabled;if(enabled&&!confirm('Enable WhatsApp for this library? Live cron stays separate.'))return;try{const r=await privateMutation('/api/v3-tools',{method:'POST',headers:{'Content-Type':'application/json','x-library-app':'1'},body:JSON.stringify({action:'whatsapp',enabled})});const v=await r.json();if(!r.ok)throw Error(v.error);setCurrentLib(prev=>prev?{...prev,whatsapp_crm_enabled:v.enabled}:prev);showToast('WhatsApp CRM '+(v.enabled?'ON':'OFF'));}catch(e){alert(e instanceof Error?e.message:'Could not update CRM');}}}>WhatsApp CRM <span className={currentLib?.whatsapp_crm_enabled?'text-emerald-700':'text-rose-700'}>{currentLib?.whatsapp_crm_enabled?'ON':'OFF'}</span></button>
                   {/* AUTO REMINDER TOGGLE BUTTON */}
                   <button
                     type="button"
@@ -2654,9 +2658,11 @@ function LibraryView() {
 
       <main className="mx-auto max-w-7xl px-4 py-5 sm:px-6 lg:px-8">
         
+        {snapshotVisible&&<p role="status" className="mb-3 rounded-xl bg-indigo-50 p-3 text-xs text-indigo-800">Showing recent data. Updating live seat and payment status; new payment and admission actions will be available after refresh.</p>}
         {reservedAdmissions.length>0&&<div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"><strong>Pending admission seats (reserved):</strong> {reservedAdmissions.map(x=>`${x.seat_no} (${x.shift})`).join(', ')}. These seats cannot be allocated until the request is reviewed.</div>}
         {isStaff&&<div className="mb-4 rounded-xl border border-indigo-100 bg-indigo-50 p-3 flex items-center justify-between gap-2 text-xs text-indigo-800"><span>{staffPermissions.students||staffPermissions.collect||staffPermissions.admission?"Admissions and fee collection require Owner Approval.":"Your student access is not enabled. Ask the owner to update permissions."} {staffPending.length>0?`${staffPending.length} payment(s) awaiting approval.`:""}</span><button type="button" onClick={()=>loadData()} className="rounded-lg bg-white border px-3 py-2 font-bold">Refresh</button></div>}
         {isStaff&&<StaffCollectionCard openRequests={()=>router.push("/staff")}/>}
+        {(!isStaff||staffPermissions.students)&&<button className="w-full mb-3 rounded-2xl border border-amber-200 bg-amber-50 text-amber-900 p-3 flex justify-between font-bold" onClick={()=>router.push('/staff?tab=holds')}><span>Student Hold & Resume</span><span>{heldStudents.length} on hold →</span></button>}
         {/* TOP 3 SUMMARY CARDS ONLY (Gross and Net moved to menu) */}
         <section className="grid gap-3 sm:gap-4 grid-cols-1 sm:grid-cols-3 mb-6">
           <article className="rounded-2xl border border-indigo-100 bg-gradient-to-br from-indigo-50/70 via-white to-white p-4 shadow-[0_2px_12px_-4px_rgba(79,70,229,0.08)]">
@@ -2870,6 +2876,7 @@ function LibraryView() {
                     <option value="online">Online</option>
                   </select>
                 </div>
+                <div><label className="block text-[11px] font-bold text-slate-500 mb-1.5">Collected By</label><select className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold" value={collectorFilter} onChange={e=>setCollectorFilter(e.target.value)}><option value="all">All collectors</option><option value="owner">Owner</option><option value="legacy">Legacy / Unknown</option>{collectors.map(x=><option key={x.id} value={x.id}>{x.name}{x.active?'':' (inactive)'}</option>)}{[...new Set(ledgerPayments.map(collectorKey))].filter(x=>!['owner','legacy'].includes(x)&&!collectors.some(c=>c.id===x)).map(x=><option key={x} value={x}>Former staff ({x.slice(0,8)})</option>)}</select></div>
                 {paymentDatePreset === "custom" && (
                   <>
                     <div>
@@ -2934,7 +2941,7 @@ function LibraryView() {
                         <th className="px-4 py-3 text-right">Amount Paid</th>
                         <th className="px-4 py-3">Payment Mode</th>
                         <th className="px-4 py-3 text-center">Months</th>
-                        <th className="px-4 py-3">Paid Until</th>
+                        <th className="px-4 py-3">Paid Until</th><th className="px-4 py-3">Collected By</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -2954,7 +2961,7 @@ function LibraryView() {
                               }`}>{paymentLabel(payment) || "Unknown"}</span>
                             </td>
                             <td className="px-4 py-3 text-center font-semibold text-slate-600">{payment.months_count ?? "—"}</td>
-                            <td className="px-4 py-3 whitespace-nowrap text-slate-600">{formatDate(payment.paid_until_date)}</td>
+                            <td className="px-4 py-3 whitespace-nowrap text-slate-600">{formatDate(payment.paid_until_date)}</td><td className="px-4 py-3 font-semibold">{collectorName(payment)}</td>
                           </tr>
                         );
                       })}
@@ -2963,7 +2970,7 @@ function LibraryView() {
                       <tr>
                         <td colSpan={3} className="px-4 py-3 text-right font-bold text-slate-600">Filtered Total</td>
                         <td className="px-4 py-3 text-right font-black text-emerald-700">{formatINR(paymentCollectionTotals.total)}</td>
-                        <td colSpan={3} />
+                        <td colSpan={4} />
                       </tr>
                     </tfoot>
                   </table>
@@ -3116,7 +3123,7 @@ function LibraryView() {
                             >
                               {student.seatNo}
                             </span>
-                            {student.photoUrl ? <img src={student.photoUrl} alt="" className="h-8 w-8 rounded-full object-cover border border-slate-200 shrink-0" /> : <span className="h-8 w-8 rounded-full bg-indigo-50 text-indigo-700 flex items-center justify-center text-xs font-bold shrink-0">{student.name.charAt(0)}</span>}
+                            {student.photoUrl ? <img loading="lazy" decoding="async" src={student.photoUrl} alt="" className="h-8 w-8 rounded-full object-cover border border-slate-200 shrink-0" /> : <span className="h-8 w-8 rounded-full bg-indigo-50 text-indigo-700 flex items-center justify-center text-xs font-bold shrink-0">{student.name.charAt(0)}</span>}
                             <span className="font-extrabold text-slate-900 text-sm truncate hover:text-indigo-600 underline-offset-2 hover:underline">
                               {student.name}
                             </span>
@@ -3173,7 +3180,7 @@ function LibraryView() {
                       </div>
 
                       <div className="mt-3 pt-2 border-t border-slate-100 flex items-center justify-between gap-1.5 flex-wrap">
-                        {student.status !== "Left" && (
+                        {student.status !== "Left" && student.status !== "On Hold" && (
                           <>
                             {canCollect&&(<button
                               type="button"
@@ -3218,7 +3225,7 @@ function LibraryView() {
                         >
                           ✏️
                         </button>)}
-                        {student.status !== "Left" ? (
+                        {student.status === "On Hold" ? (<button className="rounded-lg border border-amber-300 px-2 py-1 text-xs font-bold" onClick={()=>router.push("/staff?tab=holds")}>Resume</button>) : student.status !== "Left" ? (
                           (!isStaff?(<button
                             type="button"
                             onClick={() => handleMarkLeft(student)}
@@ -3388,12 +3395,12 @@ function LibraryView() {
                             <span className={`inline-flex rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
                               (student.balanceDue || 0) > 0 ? "bg-amber-100 text-amber-800 border border-amber-300 font-bold" : statusBadge(student.status)
                             }`}>
-                              {(student.balanceDue || 0) > 0 ? "Partial" : student.status}
+                              {student.status === "On Hold" ? "On Hold" : (student.balanceDue || 0) > 0 ? "Partial" : student.status}
                             </span>
                           </td>
                           <td className="px-5 py-3.5 text-center">
                             <div className="flex items-center justify-center gap-1.5 flex-wrap">
-                              {student.status !== "Left" && (
+                              {student.status !== "Left" && student.status !== "On Hold" && (
                                 <>
                                   {!isStaff&&(<button
                                     type="button"
@@ -3442,7 +3449,7 @@ function LibraryView() {
                               >
                                 Edit
                               </button>)}
-                              {student.status !== "Left" ? (
+                              {student.status === "On Hold" ? (<button className="rounded-lg border border-amber-300 px-2 py-1 text-xs font-bold" onClick={()=>router.push("/staff?tab=holds")}>Resume</button>) : student.status !== "Left" ? (
                                 (!isStaff?(<button
                                   type="button"
                                   title="Mark Left / Vacate Seat"
@@ -4235,7 +4242,7 @@ function LibraryView() {
                 <div className="p-2.5 rounded-xl border border-slate-100 bg-white shadow-2xs">
                   <span className="text-[10px] font-bold text-slate-400 block">Current Status</span>
                   <span className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold mt-0.5 ${statusBadge(viewStudent.status)}`}>
-                    {(viewStudent.balanceDue || 0) > 0 ? "Partial Due" : viewStudent.status}
+                    {viewStudent.status === "On Hold" ? "On Hold" : (viewStudent.balanceDue || 0) > 0 ? "Partial Due" : viewStudent.status}
                   </span>
                 </div>
               </div>
