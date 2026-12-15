@@ -1,36 +1,27 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { actor, db, sameOrigin } from '@/lib/staff-auth';
-import { isMessagingLibrary, parsePayload, sendCrm, isActiveLibrary } from '@/lib/whatsapp-server';
-export const runtime = 'nodejs';
-export const dynamic = 'force-dynamic';
-export const maxDuration = 90;
-function reply(body: object, status = 200) { return NextResponse.json(body,{status,headers:{'Cache-Control':'no-store'}}); }
-export async function POST(request: NextRequest) {
-  if (!sameOrigin(request,'x-library-wa')) return reply({error:'Forbidden'},403);
-  if (Number(request.headers.get('content-length') || 0) > 4_000_000) return reply({error:'PDF too large'},413);
-  const raw = await request.text();
-  if (raw.length > 4_000_000) return reply({error:'PDF too large'},413);
-  let body; try { body = JSON.parse(raw); } catch { return reply({error:'Invalid request'},400); }
-  const id = body?.libraryId;
-  try {
-    const a=await actor(request);
-    if (!a) return reply({error:'Library login required for WhatsApp'},401);
-    if (a.role !== 'owner' || a.library_id !== id || !isMessagingLibrary(id)) return reply({error:'Messaging access denied'},403);
-  } catch { return reply({error:'Library access check unavailable'},503); }
-  const payload = parsePayload(body);
-  if (!payload) return reply({error:'Invalid number, message or PDF'},400);
-  const phone = payload.phone;
-  const variants = [phone.slice(2),phone,'+'+phone];
-  try {
-    const supabase = db();
-    const {data: library, error: libraryError} = await supabase.from('libraries').select('plan_status,expiry_date,whatsapp_crm_enabled').eq('id',id).maybeSingle();
-    if (libraryError) return reply({error:'Library access check unavailable'},503);
-    if(library?.whatsapp_crm_enabled!==true)return reply({error:'WhatsApp CRM is switched OFF'},403);
-    if (!library || !isActiveLibrary(library)) return reply({error:'Library inactive or expired'},403);
-    const results = await Promise.all(['students','inquiries'].map(table=>supabase.from(table).select('id').eq('library_id',id).in('phone',variants).limit(1)));
-    if (!results.some(result=>!result.error && result.data && result.data.length > 0)) return reply({error:'Recipient not found in this library'},403);
-    const requestId = typeof body.requestId === 'string' && /^[\w.:-]{1,128}$/.test(body.requestId) ? body.requestId : undefined;
-    const result = await sendCrm(payload,requestId);
-    return result.ok ? reply({success:true,deliveryStatus:'submitted',messageId:result.messageId}) : reply({success:false,error:result.error},result.status);
-  } catch { return reply({error:'Messaging request failed; check before retrying'},502); }
+import {NextRequest} from 'next/server';
+import {actorContext,db,json,sameOrigin} from '@/lib/staff-auth';
+import {isMessagingLibrary,parsePayload,sendCrm,isActiveLibrary} from '@/lib/whatsapp-server';
+import {waAllowed,waColumns,type ManualWaPurpose} from '@/lib/wa-settings';
+export const runtime='nodejs';export const dynamic='force-dynamic';export const maxDuration=90;
+export async function POST(r:NextRequest){
+ if(!sameOrigin(r,'x-library-wa'))return json({error:'Forbidden'},403);
+ if(Number(r.headers.get('content-length')||0)>4_000_000)return json({error:'Payload too large'},413);
+ try{
+  const raw=await r.text();if(raw.length>4_000_000)return json({error:'Payload too large'},413);
+  const body=JSON.parse(raw);const ctx=await actorContext(r),a=ctx?.actor;
+  if(!a||!a.library_id||a.role==='admin')return json({error:'Library login required'},401);
+  const id=a.library_id,kind=(body.purpose??'custom') as ManualWaPurpose;
+  if(body.libraryId&&body.libraryId!==id||!isMessagingLibrary(id)||!['feeReceipt','manualReminder','custom','inquiry'].includes(kind))return json({error:'Messaging access denied'},403);
+  if(a.role==='staff'&&(kind!=='inquiry'||ctx?.permissions.inquiries!==true))return json({error:'Inquiry permission required; other messaging is owner only'},403);
+  const payload=parsePayload(body);if(!payload||kind==='inquiry'&&payload.fileBase64)return json({error:'Invalid phone, message or PDF'},400);
+  const variants=[payload.phone.slice(2),payload.phone,'+'+payload.phone],s=db();
+  const recipient=kind==='inquiry'?s.from('inquiries').select('id').eq('library_id',id).in('phone',variants).eq('whatsapp_opt_in',true).limit(1):s.from('students').select('id').eq('library_id',id).in('phone',variants).limit(1);
+  const [library,found]=await Promise.all([s.from('libraries').select('plan_status,expiry_date,'+waColumns).eq('id',id).maybeSingle(),recipient]);
+  if(library.error||found.error)return json({error:'Messaging access check unavailable'},503);
+  if(!library.data||!isActiveLibrary(library.data as any)||!waAllowed(library.data,kind))return json({error:'This WhatsApp message type is switched OFF'},403);
+  if(!found.data?.length)return json({error:kind==='inquiry'?'Inquiry recipient or WhatsApp consent missing':'Student not found in this library'},403);
+  const requestId=typeof body.requestId==='string'&&/^[\w.:-]{1,128}$/.test(body.requestId)?body.requestId:undefined;
+  const result=await sendCrm(payload,requestId);
+  return result.ok?json({success:true,deliveryStatus:'submitted',messageId:result.messageId}):json({success:false,error:result.error},result.status);
+ }catch{return json({error:'Messaging request failed; check before retrying'},502);}
 }

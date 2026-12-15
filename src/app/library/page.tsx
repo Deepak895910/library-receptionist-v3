@@ -1,12 +1,12 @@
 "use client";
 import {privateMutation,cacheGeneration,readPrivateMemory,writePrivateMemory,clearPrivateMemory} from "@/lib/private-memory-cache";
 
-import { useMemo, useState, useEffect, Suspense, useRef } from "react";
+import { useMemo, useState, useEffect, Suspense, useRef, useDeferredValue } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import {usePrivateIdentity} from "@/components/private-session-gate";
+import AdmissionWelcomeSettings from "@/components/admission-welcome-settings";
 import StaffCollectionCard from "@/components/staff-collection-card";
-import {makeReceipt} from "@/lib/receipt-v3";
 import { sendLibraryWhatsApp as sendWhatsAppAlert, clearMessagingSession } from "@/lib/whatsapp-client";
 
 type Shift = "Morning" | "Evening" | "Full Day" | "Random";
@@ -59,7 +59,8 @@ type Inquiry = {
   interested_shift: Shift;
   interested_seat?: string | null;
   notes: string;
-  status: "pending" | "admitted" | "closed";
+  status: "pending" | "interested" | "admitted" | "closed";
+  gender?: string|null; expected_joining_date?:string|null; follow_up_date?:string|null; whatsapp_opt_in?:boolean;
   created_at: string;
   last_called_at?: string | null;
 };
@@ -237,7 +238,7 @@ function isCashPayment(mode: string | null | undefined): boolean {
   return (mode || "").trim().toLowerCase() === "cash";
 }
 
-function downloadReceiptPDF(libName:string,ownerName:string,ownerPhone:string,student:Student,amount:number,durationLabel:string,mode:string,paymentDateStr=getLocalDateString(),validUntilDateStr?:string,detail?:{cash?:number;online?:number;due?:number;discount?:number;receiptNo?:string;collectedBy?:string}) {return makeReceipt(libName,ownerName,ownerPhone,student,amount,durationLabel,mode,paymentDateStr,validUntilDateStr,detail,true);}
+async function downloadReceiptPDF(libName:string,ownerName:string,ownerPhone:string,student:Student,amount:number,durationLabel:string,mode:string,paymentDateStr=getLocalDateString(),validUntilDateStr?:string,detail?:{cash?:number;online?:number;due?:number;discount?:number;receiptNo?:string;collectedBy?:string}) {try{const {makeReceipt}=await import("@/lib/receipt-v3");return makeReceipt(libName,ownerName,ownerPhone,student,amount,durationLabel,mode,paymentDateStr,validUntilDateStr,detail,true);}catch{alert("Receipt PDF could not open. Download it from payment history.");}}
 
 function calculateMonthlyDue(
   joiningDateStr: string,
@@ -310,33 +311,44 @@ function LibraryView() {
   const verifiedRole=identity?.role;const verifiedLibraryId=identity?.libraryId;
 
   const [activeTab, setActiveTab] = useState<DashboardTab>("students");
-  const [role,setRole]=useState<"owner"|"staff">("owner");
+  const role=verifiedRole==="staff"?"staff":"owner";
   const [staffPending,setStaffPending]=useState<string[]>([]);
-  const [staffPermissions,setStaffPermissions]=useState<{students?:boolean;collect?:boolean;admission?:boolean;photo?:boolean;discount?:boolean}>({});
+  const [staffPermissions,setStaffPermissions]=useState<{students?:boolean;collect?:boolean;admission?:boolean;photo?:boolean;discount?:boolean;inquiries?:boolean;inquiry_delete?:boolean}>({});
   const isStaff=role==="staff";
   const [snapshotVisible,setSnapshotVisible]=useState(false);
-  const canCollect=!isStaff||(!snapshotVisible&&staffPermissions.collect===true);
-  const canAdmit=!isStaff||(!snapshotVisible&&staffPermissions.admission===true);
+  const [dashboardReady,setDashboardReady]=useState(false);
+  const [dashboardError,setDashboardError]=useState("");
+  const canCollect=dashboardReady&&!snapshotVisible&&(!isStaff||staffPermissions.collect===true);
+  const canAdmit=dashboardReady&&!snapshotVisible&&(!isStaff||staffPermissions.admission===true);
+  const canInquiry=dashboardReady&&!snapshotVisible&&(!isStaff||staffPermissions.inquiries===true);
+  const canDeleteInquiry=canInquiry&&(!isStaff||staffPermissions.inquiry_delete===true);
   const [isAuthorized, setIsAuthorized] = useState<boolean | null>(null);
   const [isOnline, setIsOnline] = useState<boolean>(true);
   const [currentLib, setCurrentLib] = useState<LibraryInfo | null>(null);
   const [isLibraryActive, setIsLibraryActive] = useState<boolean | null>(null);
   const [students, setStudents] = useState<Student[]>([]);
   const [inquiries, setInquiries] = useState<Inquiry[]>([]);
+  const [inquiryCount,setInquiryCount]=useState(0),[feedbackCount,setFeedbackCount]=useState(0);
+  const [inquiryBusy,setInquiryBusy]=useState(false),[inquiryError,setInquiryError]=useState("");
+  const [inquiryFilter,setInquiryFilter]=useState("all"),[inquirySearch,setInquirySearch]=useState("");
+  const [inquiryLoading,setInquiryLoading]=useState(false),[inquiryRefresh,setInquiryRefresh]=useState(0);
   const [expenses, setExpenses] = useState<ExpenseRecord[]>([]);
   const [feedbacks, setFeedbacks] = useState<FeedbackItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
+  const deferredQuery=useDeferredValue(query);
+  const [studentLimit,setStudentLimit]=useState(40);
   const [genderFilter,setGenderFilter]=useState("all");
   const paymentRequestId=useRef("");
   const [showModal, setShowModal] = useState(false);
+  const [showWelcomeSettings,setShowWelcomeSettings]=useState(false);
+  const [welcomeOptIn,setWelcomeOptIn]=useState(false);
   const [admissionCash,setAdmissionCash]=useState("0");
   const [admissionOnline,setAdmissionOnline]=useState("0");
   const [admissionDiscount,setAdmissionDiscount]=useState("0");
   const [admissionDiscountReason,setAdmissionDiscountReason]=useState("");
   const [reservedAdmissions,setReservedAdmissions]=useState<{seat_no:string;shift:string}[]>([]);
-  useEffect(()=>{if(!isAuthorized)return;let active=true,busy=false;const load=async()=>{if(!active||busy||document.visibilityState==='hidden')return;busy=true;try{const r=await fetch('/api/admissions?reserved=1',{cache:'no-store'});if(r.ok){const v=await r.json();if(active)setReservedAdmissions(v.reserved||[]);}}catch{}finally{busy=false;}};void load();const timer=setInterval(load,30000);return()=>{active=false;clearInterval(timer);};},[isAuthorized]);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [formError, setFormError] = useState("");
@@ -359,7 +371,6 @@ function LibraryView() {
   // Top Menu Dropdown State
   const [showTopMenu, setShowTopMenu] = useState(false);
   const [pendingApprovals,setPendingApprovals]=useState(0);
-  useEffect(()=>{if(!isAuthorized||isStaff)return;let alive=true;const refresh=()=>fetch("/api/staff?summary=1",{cache:"no-store"}).then(r=>r.ok?r.json():null).then(v=>{if(alive&&v)setPendingApprovals(Number(v.pending)||0);}).catch(()=>{});refresh();const timer=setInterval(refresh,30000);window.addEventListener("v3-request-changed",refresh);return()=>{alive=false;clearInterval(timer);window.removeEventListener("v3-request-changed",refresh);};},[isAuthorized,isStaff]);
   const menuRef = useRef<HTMLDivElement>(null);
 
   const [showQrModal, setShowQrModal] = useState(false);
@@ -398,6 +409,7 @@ function LibraryView() {
   const [whatsAppStudent, setWhatsAppStudent] = useState<Student | null>(null);
   const [whatsAppMessage, setWhatsAppMessage] = useState("");
   const [sendingWhatsAppMessage, setSendingWhatsAppMessage] = useState(false);
+  const [whatsappPurpose,setWhatsappPurpose]=useState<"manualReminder"|"custom">("manualReminder");
   const [reminderPauseDate, setReminderPauseDate] = useState("");
   const [savingReminderPause, setSavingReminderPause] = useState(false);
 
@@ -460,12 +472,8 @@ function LibraryView() {
 
   const [showInquiryModal, setShowInquiryModal] = useState(false);
   const [editingInquiryId, setEditingInquiryId] = useState<string | null>(null);
-  const [inquiryForm, setInquiryForm] = useState({
-    name: "",
-    phone: "",
-    shift: "Morning" as Shift,
-    notes: "",
-  });
+  const emptyInquiry=()=>({name:"",phone:"",shift:"Morning" as Shift,notes:"",seat:"",gender:"",expected:"",followUp:"",status:"pending" as Inquiry["status"],whatsapp:false});
+  const [inquiryForm, setInquiryForm] = useState(emptyInquiry);
 
   const todayStr = getLocalDateString();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -624,7 +632,7 @@ function LibraryView() {
     if (typeof window === "undefined") return;
 
     if((verifiedRole!=='owner'&&verifiedRole!=='staff')||!verifiedLibraryId){router.replace('/');return;}
-    setRole(verifiedRole);localStorage.setItem('active_library_id',verifiedLibraryId);
+    localStorage.setItem('active_library_id',verifiedLibraryId);
     if(libId!==verifiedLibraryId){setIsAuthorized(null);router.replace('/library?id='+verifiedLibraryId);return;}setIsAuthorized(true);
   }, [libId, router,verifiedRole,verifiedLibraryId]);
 
@@ -694,8 +702,10 @@ function LibraryView() {
   ]);
 
   const dashboardLoadSequence=useRef(0);
-  const applyDashboardData=(libData:any,stuData:any,staffData:any,fetchPhotos:boolean,seq:number)=>{
-      if(staffData){setStaffPermissions(staffData.permissions);setStaffPending(staffData.pending||[]);}
+  const dashboardAbort=useRef<AbortController|null>(null);
+  const signedPhotos=useRef(new Map<string,{path:string;url:string;expires:number}>());
+  const applyDashboardData=(libData:any,stuData:any,staffData:any)=>{
+      if(staffData){setStaffPermissions(staffData.permissions||{});setStaffPending(staffData.pending||[]);setReservedAdmissions(staffData.reserved||[]);setPendingApprovals(Number(staffData.pendingApprovals)||0);setInquiryCount(Number(staffData.inquiryCount)||0);setFeedbackCount(Number(staffData.feedbackCount)||0);setExpenses(staffData.expenses||[]);}
       const selected = libData as LibraryInfo;
       setCurrentLib(selected);
 
@@ -743,70 +753,68 @@ function LibraryView() {
             pendingMonths: pendingMonths,
             balanceDue: balance,
             photoPath: item.photo_path || null,
-            photoUrl: item.photo_url || null,
+            photoUrl: signedPhotos.current.get(item.id)?.path===item.photo_path && (signedPhotos.current.get(item.id)?.expires||0)>Date.now()?signedPhotos.current.get(item.id)!.url:null,
             reminderPauseUntil: item.reminder_pause_until || null,
           };
         });
         // Private bucket: generate temporary URLs for the student list/profile.
         setStudents(formattedStudents);
-        if(fetchPhotos&&isStaff&&staffData?.permissions?.photo&&formattedStudents.some(x=>x.photoPath)){void fetch('/api/staff-dashboard?photos=1',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(v=>{if(!v||seq!==dashboardLoadSequence.current)return;const map=new Map<string,{id:string;path:string;url:string|null}>((v.photos||[]).map((x:any)=>[x.id,x]));setStudents(prev=>prev.map(x=>{const photo=map.get(x.id);return photo&&photo.path===x.photoPath?{...x,photoUrl:photo.url}:x;}));}).catch(()=>{});}
-        if(fetchPhotos&&!isStaff){void Promise.all(formattedStudents.filter(x=>x.photoPath).map(async student=>{
-          try{const {data}=await supabase.storage.from('student-photos').createSignedUrl(student.photoPath!,3600);return {id:student.id,path:student.photoPath,url:data?.signedUrl||null};}catch{return {id:student.id,path:student.photoPath,url:null};}
-        })).then(results=>{if(seq!==dashboardLoadSequence.current)return;const map=new Map(results.map(x=>[x.id,x]));setStudents(prev=>prev.map(x=>{const v=map.get(x.id);return v&&v.path===x.photoPath?{...x,photoUrl:v.url}:x;}));});}
-
       }
 
-      if(isStaff){setInquiries([]);setExpenses([]);setFeedbacks([]);}
       return true;
   };
   const loadData = async () => {
-    const targetId=verifiedLibraryId;
-    if(!targetId||targetId!==libId)return;
-    const seq=++dashboardLoadSequence.current;
-    const started=cacheGeneration();const scope=identity?.cacheScope;
-    for(const k of Object.keys(localStorage))if(k.startsWith('lib_full_cache_'))localStorage.removeItem(k);
-    let timeout:ReturnType<typeof setTimeout>|undefined;
-    const timeoutPromise = new Promise<never>((_, reject) => {timeout=setTimeout(() => reject(new Error('Network timeout')),20000);});
+    const targetId=verifiedLibraryId;if(!targetId||targetId!==libId)return;
+    const seq=++dashboardLoadSequence.current,started=cacheGeneration(),scope=identity?.cacheScope;
+    dashboardAbort.current?.abort();const controller=new AbortController();dashboardAbort.current=controller;
+    const timeout=setTimeout(()=>controller.abort(),20000);
+    setDashboardReady(false);setDashboardError("");
     try {
-      if(isStaff){
-        const staffData=await Promise.race([fetch('/api/staff-dashboard',{cache:'no-store'}).then(async r=>{const v=await r.json();if(!r.ok)throw Error(v.error);return v;}),timeoutPromise]);
-        if(seq!==dashboardLoadSequence.current)return;
-        writePrivateMemory(scope,'student-dashboard',staffData,started);
-        applyDashboardData(staffData.library,staffData.students,staffData,true,seq);setSnapshotVisible(false);return;
-      }
-      // Owner keeps authoritative data reads. Independent queries can run in parallel.
-      const [libResult,studentResult]=await Promise.race([Promise.all([
-        supabase.from('libraries').select('*').eq('id',targetId).maybeSingle(),
-        supabase.from('students').select('*').eq('library_id',targetId).order('created_at',{ascending:false})
-      ]),timeoutPromise]);
-      if(seq!==dashboardLoadSequence.current)return;
-      if(libResult.error||!libResult.data){router.replace('/');return;}
-      if(studentResult.error)throw studentResult.error;
-      const selected=libResult.data as LibraryInfo;
-      if(!applyDashboardData(selected,studentResult.data,null,true,seq))return;
-      const [inq,exp,fb]=await Promise.all([
-        supabase.from('inquiries').select('*').eq('library_id',selected.id).order('created_at',{ascending:false}),
-        supabase.from('library_expenses').select('*').eq('library_id',selected.id).order('expense_date',{ascending:false}),
-        supabase.from('library_feedbacks').select('*').eq('library_id',selected.id).order('created_at',{ascending:false})]);
-      if(seq!==dashboardLoadSequence.current)return;
-      setInquiries((inq.data as Inquiry[])||[]);setExpenses((exp.data as ExpenseRecord[])||[]);setFeedbacks((fb.data as FeedbackItem[])||[]);
-
+      const r=await fetch('/api/library-dashboard',{cache:'no-store',signal:controller.signal});
+      const v=await r.json();if(seq!==dashboardLoadSequence.current)return;
+      if(r.status===401||r.status===403){clearPrivateMemory();setStudents([]);setIsAuthorized(null);router.replace('/');return;}
+      if(!r.ok)throw Error(v.error||'Dashboard unavailable');
+      if(v.actor?.library_id!==targetId||v.actor?.role!==verifiedRole)throw Error('Session changed');
+      if(isStaff)writePrivateMemory(scope,'student-dashboard',v,started);
+      if(applyDashboardData(v.library,v.students,v)){setDashboardReady(true);setSnapshotVisible(false);}
     }catch(err){
       if(seq!==dashboardLoadSequence.current)return;
-      console.warn('Library data load failed:',err);clearPrivateMemory();
-      if(isStaff){setStudents([]);setStaffPending([]);setStaffPermissions({});setSnapshotVisible(false);setIsAuthorized(null);router.replace('/');}
-    }finally{if(timeout!==undefined)clearTimeout(timeout);if(seq===dashboardLoadSequence.current)setLoading(false);}
+      setDashboardError(err instanceof Error&&err.name!=='AbortError'?err.message:'Network timeout. Please retry.');
+      clearPrivateMemory();setSnapshotVisible(false);setStudents([]);setStaffPending([]);setStaffPermissions({});
+      setInquiries([]);setExpenses([]);setFeedbacks([]);setCurrentLib(null);
+    }finally{clearTimeout(timeout);if(seq===dashboardLoadSequence.current){setLoading(false);dashboardAbort.current=null;}}
   };
 
-  useEffect(() => {
-    if (isAuthorized) {
-      void loadData();
-    }
-    return()=>{dashboardLoadSequence.current++;};
-  }, [isAuthorized, libId, role,identity?.cacheScope]);
-
-  useEffect(()=>{if(!isAuthorized||!isStaff||!loading||!identity?.cacheReady)return;const snapshot=readPrivateMemory<any>(identity.cacheScope,'student-dashboard');if(snapshot){setSnapshotVisible(true);applyDashboardData(snapshot.library,snapshot.students,snapshot,false,dashboardLoadSequence.current);setLoading(false);}},[isAuthorized,isStaff,loading,identity?.cacheReady,identity?.cacheScope]);
-  useEffect(()=>{if(!isAuthorized)return;const refresh=()=>{void loadData();window.dispatchEvent(new Event('staff-collection-changed'));};window.addEventListener('v3-request-changed',refresh);return()=>window.removeEventListener('v3-request-changed',refresh);},[isAuthorized,libId,role]);
+  useEffect(()=>{
+    if(isAuthorized)void loadData();
+    return()=>{dashboardLoadSequence.current++;dashboardAbort.current?.abort();};
+  },[isAuthorized,libId,verifiedRole,identity?.cacheScope]);
+  useEffect(()=>{if(!isAuthorized||!isStaff||!loading||!identity?.cacheReady)return;const v=readPrivateMemory<any>(identity.cacheScope,'student-dashboard');if(v){setSnapshotVisible(true);applyDashboardData(v.library,v.students,v);setLoading(false);}},[isAuthorized,isStaff,loading,identity?.cacheReady,identity?.cacheScope]);
+  useEffect(()=>{
+    if(!isAuthorized)return;
+    const refresh=()=>{void loadData();setInquiryRefresh(n=>n+1);window.dispatchEvent(new Event('staff-collection-changed'));};
+    window.addEventListener('v3-request-changed',refresh);
+    let alive=true,busy=false;
+    const meta=async()=>{if(!alive||busy||dashboardAbort.current||document.hidden)return;busy=true;try{
+      const r=await fetch('/api/library-dashboard?view=meta',{cache:'no-store'});if(!r.ok)return;const v=await r.json();if(!alive)return;
+      setReservedAdmissions(v.reserved||[]);setPendingApprovals(Number(v.pendingApprovals)||0);setStaffPending(v.pending||[]);setInquiryCount(Number(v.inquiryCount)||0);setFeedbackCount(Number(v.feedbackCount)||0);
+    }catch{}finally{busy=false;}};
+    const timer=setInterval(meta,45000);
+    return()=>{alive=false;clearInterval(timer);window.removeEventListener('v3-request-changed',refresh);};
+  },[isAuthorized,libId,verifiedRole,identity?.cacheScope]);
+  useEffect(()=>{
+    if(!isAuthorized||!canInquiry||activeTab!=='inquiries')return;
+    const controller=new AbortController();let alive=true;setInquiryLoading(true);setInquiryError("");
+    fetch('/api/inquiries',{cache:'no-store',signal:controller.signal}).then(async r=>{const v=await r.json();if(!r.ok)throw Error(v.error);if(alive){setInquiries(v.inquiries||[]);setInquiryCount((v.inquiries||[]).length);}}).catch(e=>{if(alive)setInquiryError(e.message||'Inquiry unavailable');}).finally(()=>{if(alive)setInquiryLoading(false);});
+    return()=>{alive=false;controller.abort();};
+  },[isAuthorized,canInquiry,activeTab,inquiryRefresh]);
+  useEffect(()=>{
+    if(!isAuthorized||isStaff||activeTab!=='feedbacks'||!dashboardReady)return;
+    const controller=new AbortController();let alive=true;fetch('/api/library-dashboard?view=feedbacks',{cache:'no-store',signal:controller.signal}).then(async r=>{if(!r.ok)throw Error('Feedback unavailable');return r.json();}).then(v=>{if(alive){setFeedbacks(v.feedbacks||[]);setFeedbackCount((v.feedbacks||[]).length);}}).catch(e=>{if(alive)showToast(e.message);});
+    return()=>{alive=false;controller.abort();};
+  },[isAuthorized,isStaff,activeTab,dashboardReady]);
+  const openedInquiryFromUrl=useRef(false);
+  useEffect(()=>{if(!openedInquiryFromUrl.current&&searchParams.get('tab')==='inquiries'&&canInquiry){openedInquiryFromUrl.current=true;setActiveTab('inquiries');}},[searchParams,canInquiry]);
   const paymentDateBounds = useMemo(
     () => getPaymentDateBounds(paymentDatePreset, paymentCustomFrom, paymentCustomTo),
     [paymentDatePreset, paymentCustomFrom, paymentCustomTo]
@@ -1053,7 +1061,7 @@ function LibraryView() {
     }
 
     if(genderFilter!=="all")baseList=baseList.filter(s=>(s.gender||"")===genderFilter);
-    const q = query.trim().toLowerCase();
+    const q = deferredQuery.trim().toLowerCase();
     const matched = !q
       ? baseList
       : baseList.filter(
@@ -1076,8 +1084,34 @@ function LibraryView() {
     customFilterShift,
     customDateFrom,
     customDateTo,
-    query,genderFilter,
+    deferredQuery,genderFilter,
   ]);
+  useEffect(()=>{setStudentLimit(40);},[deferredQuery,filter,genderFilter,customFilterShift,customDateFrom,customDateTo]);
+  const visibleStudents=useMemo(()=>filtered.slice(0,studentLimit),[filtered,studentLimit]);
+  const photoIds=useMemo(()=>{
+    const list=activeTab==='students'?visibleStudents:[];const selected=viewStudent?[viewStudent]:[];
+    return [...new Set([...list,...selected].filter(x=>x.photoPath).map(x=>x.id))].sort().join(',');
+  },[activeTab,visibleStudents,viewStudent?.id,viewStudent?.photoPath]);
+  useEffect(()=>{
+    if(!dashboardReady||!photoIds)return;
+    const controller=new AbortController();let live=true;
+    const ids=photoIds.split(',').filter(id=>{const st=students.find(x=>x.id===id);const entry=signedPhotos.current.get(id);return !entry||entry.path!==st?.photoPath||entry.expires<Date.now();});
+    async function load(){
+      for(let i=0;i<ids.length;i+=60){
+        if(!live)return;
+        try{const r=await fetch('/api/library-dashboard?view=photos&ids='+encodeURIComponent(ids.slice(i,i+60).join(',')),{cache:'no-store',signal:controller.signal});if(!r.ok)return;const v=await r.json();if(!live)return;
+        const map=new Map<string,{id:string;path:string;url:string|null}>((v.photos||[]).map((x:any)=>[x.id,x]));
+        for(const x of map.values())if(x.url)signedPhotos.current.set(x.id,{path:x.path,url:x.url,expires:Date.now()+240000});
+        setStudents(prev=>prev.map(x=>{const ph=map.get(x.id);return ph&&ph.path===x.photoPath?{...x,photoUrl:ph.url}:x;}));
+        setViewStudent(prev=>{if(!prev)return prev;const ph=map.get(prev.id);return ph&&ph.path===prev.photoPath?{...prev,photoUrl:ph.url}:prev;});
+        }catch{return;}
+      }
+    }
+    const timer=setTimeout(()=>void load(),150);
+    return()=>{live=false;clearTimeout(timer);controller.abort();};
+  },[photoIds,dashboardReady]);
+  const visibleInquiries=useMemo(()=>inquiries.filter(i=>(inquiryFilter==='all'||(i.status||'pending')===inquiryFilter)&&(!inquirySearch.trim()||String(i.name).toLowerCase().includes(inquirySearch.toLowerCase().trim())||String(i.phone).includes(inquirySearch.trim()))),[inquiries,inquiryFilter,inquirySearch]);
+
 
   function showToast(message: string) {
     setToast(message);
@@ -1196,7 +1230,7 @@ function LibraryView() {
     const suggestedDate = new Date();
     suggestedDate.setDate(suggestedDate.getDate() + 2);
     setWhatsAppStudent(student);
-    setWhatsAppMessage(reminderText(student));
+    setWhatsAppMessage(reminderText(student));setWhatsappPurpose("manualReminder");
     setReminderPauseDate(getLocalDateString(suggestedDate));
   }
 
@@ -1207,7 +1241,7 @@ function LibraryView() {
     }
     setSendingWhatsAppMessage(true);
     try {
-      const sent = await sendWhatsAppAlert(whatsAppStudent.phone, whatsAppMessage.trim());
+      const sent = await sendWhatsAppAlert(whatsAppStudent.phone, whatsAppMessage.trim(),undefined,"pdf",undefined,whatsappPurpose);
       if (!sent) {
         alert("WhatsApp message send nahi hua. API/server connection check karein.");
         return;
@@ -1267,6 +1301,7 @@ function LibraryView() {
   }
 
   const handlePhoneChange = (enteredPhone: string) => {
+    setWelcomeOptIn(false);
     const cleanPhone = enteredPhone.replace(/\D/g, "").slice(-10);
     if (cleanPhone.length < 10) setRejoiningStudent(null);
     setForm((prev) => ({ ...prev, phone: cleanPhone }));
@@ -1296,108 +1331,46 @@ function LibraryView() {
     }
   };
 
-  const handleCallInquiry = async (inqId: string, phone: string) => {
-    const nowIso = new Date().toISOString();
-
-    setInquiries((prev) =>
-      prev.map((i) => (i.id === inqId ? { ...i, last_called_at: nowIso } : i))
-    );
-
-    try {
-      await supabase
-        .from("inquiries")
-        .update({ last_called_at: nowIso })
-        .eq("id", inqId);
-    } catch (err) {
-      console.warn("Call log save error:", err);
-    }
-
-    window.location.href = `tel:${phone}`;
+  async function inquiryMutation(body:Record<string,unknown>){
+    const r=await privateMutation('/api/inquiries',{method:'POST',headers:{'Content-Type':'application/json','x-library-app':'1'},body:JSON.stringify(body)});
+    const v=await r.json();if(!r.ok)throw Error(v.error||'Inquiry request failed');return v;
+  }
+  const handleCallInquiry=(inqId:string,phone:string)=>{
+    if(!canInquiry)return;
+    const link=document.createElement('a');link.href='tel:'+phone;link.click();
+    void inquiryMutation({action:'call',id:inqId}).then(v=>setInquiries(prev=>prev.map(i=>i.id===inqId?v.inquiry:i))).catch(e=>showToast(e.message));
   };
-
-  function handleOpenEditInquiry(inq: Inquiry) {
-    setEditingInquiryId(inq.id);
-    setInquiryForm({
-      name: inq.name,
-      phone: inq.phone,
-      shift: inq.interested_shift,
-      notes: inq.notes || "",
-    });
-    setShowInquiryModal(true);
+  function handleOpenEditInquiry(inq:Inquiry){
+    if(!canInquiry)return;setEditingInquiryId(inq.id);setInquiryError("");
+    setInquiryForm({name:inq.name,phone:inq.phone,shift:inq.interested_shift||"Morning",notes:inq.notes||"",seat:inq.interested_seat||"",gender:inq.gender||"",expected:inq.expected_joining_date||"",followUp:inq.follow_up_date||"",status:inq.status||"pending",whatsapp:inq.whatsapp_opt_in===true});setShowInquiryModal(true);
   }
-
-  async function handleAddInquiry(e: React.FormEvent) {
-    e.preventDefault();
-    if (!checkOnlineStatus()) return;
-    if (!currentLib?.id) return;
-
-    const payload = {
-      library_id: currentLib.id,
-      name: inquiryForm.name.trim(),
-      phone: inquiryForm.phone.replace(/\D/g, "").slice(-10),
-      interested_shift: inquiryForm.shift,
-      notes: inquiryForm.notes.trim(),
-      status: "pending" as const,
-    };
-
-    if (editingInquiryId) {
-      const { error } = await supabase
-        .from("inquiries")
-        .update({
-          name: payload.name,
-          phone: payload.phone,
-          interested_shift: payload.interested_shift,
-          notes: payload.notes,
-        })
-        .eq("id", editingInquiryId);
-
-      if (!error) {
-        setInquiries((prev) =>
-          prev.map((i) => (i.id === editingInquiryId ? { ...i, ...payload } : i))
-        );
-        setShowInquiryModal(false);
-        setEditingInquiryId(null);
-        setInquiryForm({ name: "", phone: "", shift: "Morning", notes: "" });
-        showToast("Inquiry lead successfully update ho gayi!");
-      } else {
-        alert("Update error: " + (error?.message || "Unknown error"));
-      }
-    } else {
-      const { data, error } = await supabase.from("inquiries").insert([payload]).select();
-      if (!error && data) {
-        setInquiries((prev) => [data[0] as Inquiry, ...prev]);
-        setShowInquiryModal(false);
-        setInquiryForm({ name: "", phone: "", shift: "Morning", notes: "" });
-        showToast("New Inquiry entry saved!");
-      } else {
-        alert("Error saving inquiry: " + (error?.message || "Unknown"));
-      }
-    }
+  async function handleAddInquiry(e:React.FormEvent){
+    e.preventDefault();if(!canInquiry||!checkOnlineStatus()||inquiryBusy)return;
+    setInquiryBusy(true);setInquiryError("");
+    try{
+      const v=await inquiryMutation({action:editingInquiryId?"edit":"create",id:editingInquiryId,name:inquiryForm.name,phone:inquiryForm.phone,interested_shift:inquiryForm.shift,interested_seat:inquiryForm.seat,gender:inquiryForm.gender,notes:inquiryForm.notes,status:inquiryForm.status,expected_joining_date:inquiryForm.expected,follow_up_date:inquiryForm.followUp,whatsapp_opt_in:inquiryForm.whatsapp});
+      setInquiries(prev=>editingInquiryId?prev.map(i=>i.id===v.inquiry.id?v.inquiry:i):[v.inquiry,...prev]);
+      if(!editingInquiryId)setInquiryCount(n=>n+1);
+      setShowInquiryModal(false);setEditingInquiryId(null);setInquiryForm(emptyInquiry());showToast("Inquiry saved directly. No approval needed.");
+    }catch(e){setInquiryError(e instanceof Error?e.message:"Inquiry save failed");}finally{setInquiryBusy(false);}
   }
-
-  async function handleDeleteInquiry(id: string) {
-    if (!checkOnlineStatus()) return;
-    if (!confirm("Are you sure you want to delete this inquiry?")) return;
-    const { error } = await supabase.from("inquiries").delete().eq("id", id);
-    if (!error) {
-      setInquiries((prev) => prev.filter((i) => i.id !== id));
-      setSelectedInquiryIds((prev) => prev.filter((item) => item !== id));
-      showToast("Inquiry deleted.");
-    }
+  async function handleDeleteInquiry(id:string){
+    if(!canDeleteInquiry||!checkOnlineStatus()||inquiryBusy||!confirm("Delete this inquiry?"))return;
+    setInquiryBusy(true);try{await inquiryMutation({action:'delete',id});setInquiries(prev=>prev.filter(i=>i.id!==id));setInquiryCount(n=>Math.max(0,n-1));setSelectedInquiryIds(prev=>prev.filter(i=>i!==id));showToast("Inquiry deleted.");}catch(e){alert(e instanceof Error?e.message:"Delete failed");}finally{setInquiryBusy(false);}
   }
-
-  function handleConvertInquiryToStudent(inq: Inquiry) {
-    handleOpenAdd(inq.interested_seat || "");
-    setForm({
-      seatNo: inq.interested_seat || "",
-      name: inq.name,
-      phone: inq.phone,
-      shift: inq.interested_shift,
-      monthlyFee: "600",
-      gender: "",
-      joiningDate: todayStr,
-    });
+  function handleConvertInquiryToStudent(inq:Inquiry){
+    if(!canAdmit||inq.status==='admitted'||inq.status==='closed')return;
+    handleOpenAdd(inq.interested_seat||"");
+    const existing=students.find(s=>s.phone===inq.phone&&s.status==='Left');
+    if(existing&&!isStaff)setRejoiningStudent(existing);
+    setForm({seatNo:inq.interested_seat||"",name:inq.name,phone:inq.phone,shift:inq.interested_shift||"Morning",monthlyFee:"600",gender:inq.gender||"",joiningDate:inq.expected_joining_date||todayStr});
     setActiveTab("students");
+  }
+  async function handleInquiryWhatsApp(inq:Inquiry){
+    if(!canInquiry||!inq.whatsapp_opt_in)return;
+    const message=prompt("WhatsApp message for this consenting lead",`Namaste ${inq.name}, thank you for contacting ${currentLib?.name||"our library"}. Would you like to schedule your trial slot?`);
+    if(!message?.trim())return;const ok=await sendWhatsAppAlert(inq.phone,message.trim(),undefined,"pdf",undefined,"inquiry");
+    showToast(ok?"Inquiry message submitted.":"Message not sent. Check WhatsApp settings and connection.");
   }
 
   // Automated Inquiries Broadcast via Render API
@@ -1407,8 +1380,8 @@ function LibraryView() {
       return;
     }
 
-    const targets = inquiries.filter((i) => selectedInquiryIds.includes(i.id));
-    if (targets.length === 0) return;
+    const targets = inquiries.filter((i) => selectedInquiryIds.includes(i.id)&&i.whatsapp_opt_in);
+    if (targets.length === 0) {alert("No selected inquiries have WhatsApp consent.");return;}
 
     setBroadcastingInquiries(true);
     setBroadcastInquiryProgress({ current: 0, total: targets.length });
@@ -1416,7 +1389,7 @@ function LibraryView() {
     let submitted = 0;
     try {
       for (const [index, lead] of targets.entries()) {
-        if (await sendWhatsAppAlert(lead.phone, inquiryBroadcastMsg)) submitted++;
+        if (await sendWhatsAppAlert(lead.phone, inquiryBroadcastMsg,undefined,"pdf",undefined,"inquiry")) submitted++;
         setBroadcastInquiryProgress({ current: index + 1, total: targets.length });
         if (index < targets.length - 1) await new Promise(resolve => setTimeout(resolve, 1500));
       }
@@ -1547,6 +1520,7 @@ function LibraryView() {
 
   function handleOpenAdd(suggestedSeat = "") {
     if(!canAdmit)return;
+    setWelcomeOptIn(false);
     setAdmissionCash("0");setAdmissionOnline("0");setAdmissionDiscount("0");setAdmissionDiscountReason("");
     setStudentPhotoFile(null);
     setRemoveStudentPhoto(false);
@@ -1567,6 +1541,7 @@ function LibraryView() {
   }
 
   function handleOpenEdit(student: Student) {
+    setWelcomeOptIn(false);
     if(student.status === "On Hold"){router.push("/staff?tab=holds");return;}
     if(isStaff)return;
     setStudentPhotoFile(null);
@@ -1759,7 +1734,7 @@ function LibraryView() {
 
       setSelectedStudentIds([]);
       for (const receipt of pendingReceipts) {
-        if (await sendWhatsAppAlert(receipt.phone, receipt.message)) receiptSubmitted++;
+        if (await sendWhatsAppAlert(receipt.phone, receipt.message,undefined,"pdf",undefined,"feeReceipt")) receiptSubmitted++;
       }
       showToast(`✓ ${studentsToUpdate.length} students paid! ${receiptSubmitted}/${studentsToUpdate.length} receipts submitted on WhatsApp.`);
     } catch (err: any) {
@@ -1791,7 +1766,7 @@ function LibraryView() {
 
     let submitted = 0;
     for (const [index, student] of dueStudents.entries()) {
-      if (await sendWhatsAppAlert(student.phone, reminderText(student))) submitted++;
+      if (await sendWhatsAppAlert(student.phone, reminderText(student),undefined,"pdf",undefined,"manualReminder")) submitted++;
       if (index < dueStudents.length - 1) await new Promise(resolve => setTimeout(resolve, 2000));
     }
     showToast(`${submitted}/${dueStudents.length} reminders submitted; check unconfirmed before retrying.`);
@@ -2008,7 +1983,7 @@ function LibraryView() {
     e.preventDefault();if(!canCollect||!collectStudent||!currentLib||savingFee||!checkOnlineStatus())return;
     const student=collectStudent;const lib=currentLib;const mode=paymentMode;const cash=mode==='Cash + Online'?Number(mixedCash):mode==='Cash'?Number(customAmount):0;const online=mode==='Cash + Online'?Number(mixedOnline):mode==='UPI/Online'?Number(customAmount):0;
     if(!Number.isFinite(cash)||!Number.isFinite(online)||cash<0||online<0||cash+online<=0||(mode==='Cash + Online'&&(cash<=0||online<=0))){alert('Enter valid payment amounts');return;}
-    setSavingFee(true);try{const r=await privateMutation('/api/staff',{method:'POST',headers:{'Content-Type':'application/json','x-library-app':'1'},body:JSON.stringify({action:'payment',id:paymentRequestId.current||crypto.randomUUID(),student:student.id,cash,online,months:durationMode==='months'?collectMonths:1,days:durationMode==='days'?customDaysCount:0,date:collectCustomDate,discount:!isStaff&&isFullSettlement,discountAmount:Number(discountAmount||0),discountReason})});const data=await r.json();if(!r.ok)throw Error(data.error);const row=data.payment;setCollectStudent(null);if(isStaff){setStaffPending(prev=>prev.includes(student.id)?prev:[...prev,student.id]);showToast("Payment submitted for owner approval. No receipt issued yet.");window.dispatchEvent(new Event("staff-collection-changed"));return;}await loadData();const paidUntil=Number(row.remaining_due)===0?row.target_date:student.lastPaidDate;downloadReceiptPDF(lib.name,lib.owner_name,lib.phone,student,cash+online,durationMode==='days'?`${customDaysCount} Days`:`${collectMonths} Month(s)`,mode,collectCustomDate,paidUntil||undefined,{cash,online,due:Number(row.remaining_due),discount:Number(row.discount_amount||0),receiptNo:'LIB-'+row.id.slice(0,8)});showToast('Payment saved. WhatsApp: '+row.receipt_status);}catch(err){alert((err instanceof Error?err.message:'Payment failed')+'. Check history before retrying.');}finally{setSavingFee(false);}
+    setSavingFee(true);try{const r=await privateMutation('/api/staff',{method:'POST',headers:{'Content-Type':'application/json','x-library-app':'1'},body:JSON.stringify({action:'payment',id:paymentRequestId.current||crypto.randomUUID(),student:student.id,cash,online,months:durationMode==='months'?collectMonths:1,days:durationMode==='days'?customDaysCount:0,date:collectCustomDate,discount:!isStaff&&isFullSettlement,discountAmount:Number(discountAmount||0),discountReason})});const data=await r.json();if(!r.ok)throw Error(data.error);const row=data.payment;setCollectStudent(null);if(isStaff){setStaffPending(prev=>prev.includes(student.id)?prev:[...prev,student.id]);showToast("Payment submitted for owner approval. No receipt issued yet.");window.dispatchEvent(new Event("staff-collection-changed"));return;}void loadData();const paidUntil=Number(row.remaining_due)===0?row.target_date:student.lastPaidDate;downloadReceiptPDF(lib.name,lib.owner_name,lib.phone,student,cash+online,durationMode==='days'?`${customDaysCount} Days`:`${collectMonths} Month(s)`,mode,collectCustomDate,paidUntil||undefined,{cash,online,due:Number(row.remaining_due),discount:Number(row.discount_amount||0),receiptNo:'LIB-'+row.id.slice(0,8)});showToast('Payment saved. WhatsApp: '+row.receipt_status);}catch(err){alert((err instanceof Error?err.message:'Payment failed')+'. Check history before retrying.');}finally{setSavingFee(false);}
   }
 
   async function handleSaveSeatConfiguration() {
@@ -2092,7 +2067,7 @@ function LibraryView() {
     event.preventDefault();
     if (!checkOnlineStatus()) return;
 
-    if (savingStudent) return;
+    if (savingStudent||!dashboardReady) return;
     setSavingStudent(true);
     setFormError("");
 
@@ -2133,7 +2108,7 @@ function LibraryView() {
         if(cash+online>0&&!canCollect)throw Error("Collection permission required");
         if(discount>0&&(!staffPermissions.discount||!admissionDiscountReason.trim()))throw Error("Discount permission and reason required");
         let photo:string|null=null; if(studentPhotoFile){if(!staffPermissions.photo)throw Error("Photo permission required");const file=await compressStudentPhoto(studentPhotoFile);const bytes=new Uint8Array(await file.arrayBuffer());let binary="";for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));photo=btoa(binary);}
-        const r=await privateMutation("/api/admissions",{method:"POST",headers:{"Content-Type":"application/json","x-library-app":"1"},body:JSON.stringify({action:"submit",name:form.name.trim(),phone:cleanPhone,gender:form.gender,seat:seatNo,shift:form.shift,fee:Number(form.monthlyFee),joining:form.joiningDate,photo,cash,online,discount,discountReason:admissionDiscountReason})});const v=await r.json();if(!r.ok)throw Error(v.error);setShowModal(false);window.dispatchEvent(new Event("staff-collection-changed"));showToast("Admission and initial payment submitted for one owner approval. No receipt until approved.");setReservedAdmissions(prev=>seatNo!=="FLOATING"&&seatNo!=="WAITING"&&seatNo!=="HOLD"&&form.shift!=="Random"?[...prev,{seat_no:seatNo,shift:form.shift}]:prev);return;
+        const r=await privateMutation("/api/admissions",{method:"POST",headers:{"Content-Type":"application/json","x-library-app":"1"},body:JSON.stringify({action:"submit",name:form.name.trim(),phone:cleanPhone,gender:form.gender,seat:seatNo,shift:form.shift,fee:Number(form.monthlyFee),joining:form.joiningDate,photo,cash,online,discount,discountReason:admissionDiscountReason,welcomeOptIn:welcomeOptIn&&["male","female"].includes(form.gender)})});const v=await r.json();if(!r.ok)throw Error(v.error);setShowModal(false);window.dispatchEvent(new Event("staff-collection-changed"));showToast("Admission and initial payment submitted for one owner approval. No receipt until approved.");setReservedAdmissions(prev=>seatNo!=="FLOATING"&&seatNo!=="WAITING"&&seatNo!=="HOLD"&&form.shift!=="Random"?[...prev,{seat_no:seatNo,shift:form.shift}]:prev);return;
       }
       const compressedPhoto = studentPhotoFile ? await compressStudentPhoto(studentPhotoFile) : null;
 
@@ -2290,6 +2265,7 @@ function LibraryView() {
 
       const { dueDateText, status, pendingMonths } = calculateMonthlyDue(form.joiningDate, null);
       const newPayload: any = {
+        ...(welcomeOptIn&&["male","female"].includes(form.gender)?{welcome_opt_in:true}:{}),
         name: form.name.trim(),
           gender: form.gender || null,
         phone: cleanPhone,
@@ -2398,6 +2374,7 @@ function LibraryView() {
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900 pb-28 md:pb-12 font-sans antialiased">
+      {verifiedRole==="owner"&&showWelcomeSettings&&<AdmissionWelcomeSettings onClose={()=>setShowWelcomeSettings(false)} onSaved={v=>setCurrentLib(prev=>prev?{...prev,whatsapp_crm_enabled:v.master,auto_reminder_enabled:v.autoReminder}:prev)}/>}
       {!isOnline && (
         <div className="bg-gradient-to-r from-amber-500 to-orange-500 text-slate-950 text-xs font-bold py-1.5 px-4 text-center sticky top-0 z-50 shadow-sm flex items-center justify-center gap-2">
           <span>⚡ Offline Mode:</span>
@@ -2478,7 +2455,7 @@ function LibraryView() {
             >
               <span>🪑 Seat Grid Map</span>
             </button>
-            {!isStaff&&(<button
+            {canInquiry&&(<button
               type="button"
               onClick={() => setActiveTab("inquiries")}
               className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
@@ -2489,7 +2466,7 @@ function LibraryView() {
             >
               <span>📋 Inquiries</span>
               <span className="text-[11px] bg-purple-50 text-purple-700 px-2 py-0.5 rounded-full font-extrabold">
-                {inquiries.length}
+                {inquiryCount}
               </span>
             </button>)}
             <button
@@ -2566,6 +2543,7 @@ function LibraryView() {
                   <button type="button" onClick={() => openManager("lockers")} className="w-full flex items-center gap-2.5 px-3 py-2 text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 rounded-xl transition text-left font-bold"><span>🔐</span><span>Locker Management</span></button>
 
                   <button type="button" className="w-full flex items-center justify-between rounded-xl px-3 py-2 font-bold text-slate-700 hover:bg-indigo-50" onClick={async()=>{const enabled=!currentLib?.whatsapp_crm_enabled;if(enabled&&!confirm('Enable WhatsApp for this library? Live cron stays separate.'))return;try{const r=await privateMutation('/api/v3-tools',{method:'POST',headers:{'Content-Type':'application/json','x-library-app':'1'},body:JSON.stringify({action:'whatsapp',enabled})});const v=await r.json();if(!r.ok)throw Error(v.error);setCurrentLib(prev=>prev?{...prev,whatsapp_crm_enabled:v.enabled}:prev);showToast('WhatsApp CRM '+(v.enabled?'ON':'OFF'));}catch(e){alert(e instanceof Error?e.message:'Could not update CRM');}}}>WhatsApp CRM <span className={currentLib?.whatsapp_crm_enabled?'text-emerald-700':'text-rose-700'}>{currentLib?.whatsapp_crm_enabled?'ON':'OFF'}</span></button>
+                  <button type="button" onClick={()=>{setShowTopMenu(false);setShowWelcomeSettings(true);}} className="w-full text-left px-3 py-2 rounded-xl font-bold text-slate-700 hover:bg-indigo-50">WhatsApp Settings & Group Links</button>
                   {/* AUTO REMINDER TOGGLE BUTTON */}
                   <button
                     type="button"
@@ -2658,10 +2636,11 @@ function LibraryView() {
 
       <main className="mx-auto max-w-7xl px-4 py-5 sm:px-6 lg:px-8">
         
+        {dashboardError&&<div role="alert" className="mb-3 rounded-xl bg-rose-50 p-3 text-sm text-rose-800">{dashboardError} <button type="button" className="ml-2 underline font-bold" onClick={()=>void loadData()}>Retry</button></div>}
         {snapshotVisible&&<p role="status" className="mb-3 rounded-xl bg-indigo-50 p-3 text-xs text-indigo-800">Showing recent data. Updating live seat and payment status; new payment and admission actions will be available after refresh.</p>}
         {reservedAdmissions.length>0&&<div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"><strong>Pending admission seats (reserved):</strong> {reservedAdmissions.map(x=>`${x.seat_no} (${x.shift})`).join(', ')}. These seats cannot be allocated until the request is reviewed.</div>}
         {isStaff&&<div className="mb-4 rounded-xl border border-indigo-100 bg-indigo-50 p-3 flex items-center justify-between gap-2 text-xs text-indigo-800"><span>{staffPermissions.students||staffPermissions.collect||staffPermissions.admission?"Admissions and fee collection require Owner Approval.":"Your student access is not enabled. Ask the owner to update permissions."} {staffPending.length>0?`${staffPending.length} payment(s) awaiting approval.`:""}</span><button type="button" onClick={()=>loadData()} className="rounded-lg bg-white border px-3 py-2 font-bold">Refresh</button></div>}
-        {isStaff&&<StaffCollectionCard openRequests={()=>router.push("/staff")}/>}
+        {isStaff&&dashboardReady&&<StaffCollectionCard openRequests={()=>router.push("/staff")}/>}
         {(!isStaff||staffPermissions.students)&&<button className="w-full mb-3 rounded-2xl border border-amber-200 bg-amber-50 text-amber-900 p-3 flex justify-between font-bold" onClick={()=>router.push('/staff?tab=holds')}><span>Student Hold & Resume</span><span>{heldStudents.length} on hold →</span></button>}
         {/* TOP 3 SUMMARY CARDS ONLY (Gross and Net moved to menu) */}
         <section className="grid gap-3 sm:gap-4 grid-cols-1 sm:grid-cols-3 mb-6">
@@ -3085,7 +3064,7 @@ function LibraryView() {
               ) : filtered.length === 0 ? (
                 <div className="p-8 text-center text-slate-500 text-xs">Koi student nahi mila.</div>
               ) : (
-                filtered.map((student) => {
+                visibleStudents.map((student) => {
                   const isSelected = selectedStudentIds.includes(student.id);
                   const isDue = student.status === "Due Today" || student.status === "Overdue" || (student.balanceDue || 0) > 0;
                   return (
@@ -3286,7 +3265,7 @@ function LibraryView() {
                       <td colSpan={12} className="px-5 py-10 text-center text-slate-500">Koi student nahi mila.</td>
                     </tr>
                   ) : (
-                    filtered.map((student) => {
+                    visibleStudents.map((student) => {
                       const isSelected = selectedStudentIds.includes(student.id);
                       return (
                         <tr
@@ -3477,23 +3456,24 @@ function LibraryView() {
                 </tbody>
               </table>
             </div>
+            {filtered.length>studentLimit&&<div className="border-t p-3 text-center"><button type="button" onClick={()=>setStudentLimit(n=>n+40)} className="rounded-xl bg-indigo-50 px-4 py-2 text-sm font-bold text-indigo-700">Show more ({visibleStudents.length} / {filtered.length})</button></div>}
           </section>
         )}
 
         {/* TAB 3: INQUIRIES VIEW (With Selection & Auto API Broadcast) */}
-        {activeTab === "inquiries" && (
+        {activeTab === "inquiries" && canInquiry && (
           <section className="rounded-2xl border border-slate-200/80 bg-white shadow-sm overflow-hidden mb-8">
             <div className="p-4 border-b border-slate-100 flex flex-col sm:flex-row gap-3 sm:items-center justify-between bg-slate-50/70">
               <div>
                 <h3 className="font-extrabold text-slate-900">New Admission Leads & Inquiries</h3>
-                <p className="text-xs text-slate-500">Call, track timestamps, edit leads or convert into students.</p>
+                <p className="text-xs text-slate-500">Direct entry and follow-up · No approval required. Admission still requires approval for staff.</p>
               </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => {
                     setEditingInquiryId(null);
-                    setInquiryForm({ name: "", phone: "", shift: "Morning", notes: "" });
+                    setInquiryForm(emptyInquiry());setInquiryError("");
                     setShowInquiryModal(true);
                   }}
                   className="bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold px-3.5 py-1.5 rounded-xl shadow-xs transition"
@@ -3503,6 +3483,9 @@ function LibraryView() {
               </div>
             </div>
 
+            <div className="flex flex-wrap gap-2 border-b p-3"><input value={inquirySearch} onChange={e=>setInquirySearch(e.target.value)} placeholder="Search name or mobile" className="rounded-xl border px-3 py-2 text-xs flex-1 min-w-36"/><select aria-label="Inquiry status" value={inquiryFilter} onChange={e=>setInquiryFilter(e.target.value)} className="rounded-xl border px-3 py-2 text-xs">{["all","pending","interested","admitted","closed"].map(x=><option key={x} value={x}>{x==="admitted"?"Converted":x}</option>)}</select><button type="button" onClick={()=>setInquiryRefresh(n=>n+1)} className="rounded-xl border px-3 py-2 text-xs font-bold">Refresh</button></div>
+            {inquiryError&&!showInquiryModal&&<p role="alert" className="p-3 text-rose-700 text-xs">{inquiryError}</p>}
+            {inquiryLoading&&<p className="p-3 text-slate-500 text-xs">Loading inquiries…</p>}
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-50 text-[11px] uppercase tracking-wide text-slate-500 border-b border-slate-100">
@@ -3526,14 +3509,14 @@ function LibraryView() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 font-medium">
-                  {inquiries.length === 0 ? (
+                  {visibleInquiries.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="px-5 py-12 text-center text-slate-400">
                         Abhi tak koi inquiry entry nahi hai. "+ Add Inquiry" se jod sakte hain.
                       </td>
                     </tr>
                   ) : (
-                    inquiries.map((inq) => {
+                    visibleInquiries.map((inq) => {
                       const isSelected = selectedInquiryIds.includes(inq.id);
                       return (
                         <tr key={inq.id} className={`hover:bg-slate-50/70 transition ${isSelected ? "bg-purple-50/40" : ""}`}>
@@ -3545,7 +3528,7 @@ function LibraryView() {
                               className="w-4 h-4 rounded text-purple-600 focus:ring-purple-500 cursor-pointer"
                             />)}
                           </td>
-                          <td className="px-5 py-3.5 font-bold text-slate-900">{inq.name}</td>
+                          <td className="px-5 py-3.5 font-bold text-slate-900">{inq.name}<span className="block text-xs font-medium text-indigo-700 capitalize">{inq.status==="admitted"?"Converted":inq.status||"pending"}</span><span className="block text-[10px] text-slate-500">{inq.gender||""}</span></td>
                           <td className="px-5 py-3.5">
                             <div className="flex items-center gap-2">
                               <span className="font-mono text-slate-700 font-bold">{inq.phone}</span>
@@ -3557,17 +3540,7 @@ function LibraryView() {
                               >
                                 📞
                               </button>
-                              <a
-                                href={`https://wa.me/91${inq.phone}?text=${encodeURIComponent(
-                                  `Namaste ${inq.name}, thank you for contacting ${currentLib?.name || "our library"}. Would you like to schedule your trial slot today?`
-                                )}`}
-                                target="_blank"
-                                rel="noreferrer"
-                                title="WhatsApp Chat"
-                                className="w-6 h-6 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-md flex items-center justify-center text-xs font-bold"
-                              >
-                                💬
-                              </a>
+                              <button type="button" onClick={()=>void handleInquiryWhatsApp(inq)} disabled={!inq.whatsapp_opt_in} title={inq.whatsapp_opt_in?"WhatsApp inquiry message":"WhatsApp consent required"} className="w-6 h-6 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-md disabled:opacity-30">💬</button>
                             </div>
                             <div className="mt-1">
                               {inq.last_called_at ? (
@@ -3593,13 +3566,13 @@ function LibraryView() {
                               <span className="text-slate-400 italic">Not selected</span>
                             )}
                           </td>
-                          <td className="px-5 py-3.5 text-slate-600">{inq.notes || "General Inquiry"}</td>
+                          <td className="px-5 py-3.5 text-slate-600">{inq.notes || "General Inquiry"}{inq.follow_up_date&&<span className="block text-indigo-700 text-xs">Follow-up: {formatDate(inq.follow_up_date)}</span>}{inq.expected_joining_date&&<span className="block text-xs">Expected: {formatDate(inq.expected_joining_date)}</span>}</td>
                           <td className="px-5 py-3.5 text-slate-500">{formatDate(inq.created_at)}</td>
                           <td className="px-5 py-3.5 text-center">
                             <div className="flex items-center justify-center gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => handleConvertInquiryToStudent(inq)}
+                                onClick={() => handleConvertInquiryToStudent(inq)} disabled={!canAdmit||inq.status==="closed"||inq.status==="admitted"}
                                 className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-2.5 py-1 rounded-md shadow-xs transition"
                               >
                                 Enroll 🎓
@@ -3614,7 +3587,7 @@ function LibraryView() {
                               </button>
                               <button
                                 type="button"
-                                onClick={() => handleDeleteInquiry(inq.id)}
+                                onClick={() => handleDeleteInquiry(inq.id)} disabled={!canDeleteInquiry||inquiryBusy}
                                 className="text-red-500 hover:text-red-700 font-bold px-2 py-1"
                                 title="Delete Lead"
                               >
@@ -3815,7 +3788,7 @@ function LibraryView() {
           <span className="text-[10px] mt-1">Seats</span>
         </button>
 
-        {!isStaff&&(<button
+        {canInquiry&&(<button
           type="button"
           onClick={() => setActiveTab("inquiries")}
           className={`flex-1 flex flex-col items-center py-1 rounded-xl transition ${
@@ -3823,7 +3796,7 @@ function LibraryView() {
           }`}
         >
           <span className="text-lg leading-none">📋</span>
-          <span className="text-[10px] mt-1">Leads</span>
+          <span className="text-[10px] mt-1">Inquiry</span>
         </button>)}
 
         <button
@@ -3960,12 +3933,12 @@ function LibraryView() {
             <div>
               <div className="mb-1.5 flex items-center justify-between gap-2">
                 <label className="text-xs font-bold text-slate-700">Message (aap edit kar sakte hain)</label>
-                <button type="button" onClick={() => setWhatsAppMessage(reminderText(whatsAppStudent))}
+                <button type="button" onClick={() => {setWhatsAppMessage(reminderText(whatsAppStudent));setWhatsappPurpose("manualReminder");}}
                   className="text-[11px] rounded-lg bg-slate-100 px-2.5 py-1 font-bold text-slate-700 hover:bg-slate-200">
                   Default Fee Reminder
                 </button>
               </div>
-              <textarea rows={7} value={whatsAppMessage} onChange={(e) => setWhatsAppMessage(e.target.value)}
+              <select aria-label="WhatsApp message type" className="mb-2 w-full rounded-xl border p-2 text-xs" value={whatsappPurpose} onChange={e=>setWhatsappPurpose(e.target.value as "manualReminder"|"custom")}><option value="manualReminder">Manual fee reminder</option><option value="custom">Custom message</option></select><textarea rows={7} value={whatsAppMessage} onChange={(e) => setWhatsAppMessage(e.target.value)}
                 placeholder="Yahan apna custom WhatsApp message likhein..."
                 className="w-full rounded-xl border border-slate-200 p-3 text-sm outline-none focus:ring-2 focus:ring-emerald-500/20" />
               <button type="button" disabled={sendingWhatsAppMessage || !whatsAppMessage.trim()} onClick={handleSendIndividualWhatsApp}
@@ -4393,9 +4366,9 @@ function LibraryView() {
       )}
 
       {/* Modal: Add Inquiry */}
-      {showInquiryModal && (
+      {showInquiryModal && canInquiry && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
-          <form onSubmit={handleAddInquiry} className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl space-y-3">
+          <form onSubmit={handleAddInquiry} className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-2xl bg-white p-5 shadow-2xl space-y-3">
             <div className="flex justify-between items-center">
               <h3 className="text-base font-bold text-slate-900">
                 {editingInquiryId ? "Edit Admission Lead" : "Add New Admission Lead"}
@@ -4423,7 +4396,7 @@ function LibraryView() {
               required
               placeholder="Phone (10 digits)"
               value={inquiryForm.phone}
-              onChange={(e) => setInquiryForm({ ...inquiryForm, phone: e.target.value })}
+              onChange={(e) => setInquiryForm({ ...inquiryForm, phone: e.target.value, whatsapp:false })}
               className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs"
             />
             <div>
@@ -4439,6 +4412,11 @@ function LibraryView() {
                 <option value="Random">Random / Flexible</option>
               </select>
             </div>
+            <div className="grid grid-cols-2 gap-2"><label className="text-xs font-bold">Preferred seat<input value={inquiryForm.seat} onChange={e=>setInquiryForm({...inquiryForm,seat:e.target.value})} maxLength={80} className="w-full rounded-xl border p-2"/></label><label className="text-xs font-bold">Gender<select value={inquiryForm.gender} onChange={e=>setInquiryForm({...inquiryForm,gender:e.target.value})} className="w-full rounded-xl border p-2"><option value="">Not specified</option><option value="male">Male</option><option value="female">Female</option><option value="other">Other</option></select></label></div>
+            <div className="grid grid-cols-2 gap-2"><label className="text-xs font-bold">Expected joining<input type="date" value={inquiryForm.expected} onChange={e=>setInquiryForm({...inquiryForm,expected:e.target.value})} className="w-full rounded-xl border p-2"/></label><label className="text-xs font-bold">Follow-up date<input type="date" value={inquiryForm.followUp} onChange={e=>setInquiryForm({...inquiryForm,followUp:e.target.value})} className="w-full rounded-xl border p-2"/></label></div>
+            <label className="block text-xs font-bold">Inquiry status<select disabled={inquiryForm.status==="admitted"} value={inquiryForm.status} onChange={e=>setInquiryForm({...inquiryForm,status:e.target.value as Inquiry["status"]})} className="w-full rounded-xl border p-2"><option value="pending">Pending</option><option value="interested">Interested</option><option value="closed">Closed</option>{inquiryForm.status==="admitted"&&<option value="admitted">Converted</option>}</select></label>
+            <label className="flex items-start gap-2 text-xs"><input type="checkbox" checked={inquiryForm.whatsapp} onChange={e=>setInquiryForm({...inquiryForm,whatsapp:e.target.checked})}/> Candidate agrees to receive inquiry follow-up via WhatsApp.</label>
+            {inquiryError&&<p role="alert" className="text-rose-700 text-xs">{inquiryError}</p>}
             <textarea
               placeholder="Notes (e.g. Demanded Seat 12, Looking for demo slot)"
               value={inquiryForm.notes}
@@ -4457,8 +4435,8 @@ function LibraryView() {
                 Cancel
               </button>
               <button
-                type="submit"
-                className="bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold px-4 py-2 rounded-xl"
+                type="submit" disabled={inquiryBusy}
+                className="bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold px-4 py-2 rounded-xl disabled:opacity-50"
               >
                 {editingInquiryId ? "Update Lead" : "Save Inquiry"}
               </button>
@@ -4549,7 +4527,7 @@ function LibraryView() {
                 />
               </div>
 
-              <div><label className="text-xs font-semibold text-slate-500 mb-1 block">Gender</label><select value={form.gender} onChange={e=>setForm({...form,gender:e.target.value})} className="w-full rounded-xl border border-slate-200 p-2 text-xs"><option value="">Not specified</option><option value="male">Male</option><option value="female">Female</option><option value="other">Other</option></select></div>
+              <div><label className="text-xs font-semibold text-slate-500 mb-1 block">Gender</label><select value={form.gender} onChange={e=>{setWelcomeOptIn(false);setForm({...form,gender:e.target.value});}} className="w-full rounded-xl border border-slate-200 p-2 text-xs"><option value="">Not specified</option><option value="male">Male</option><option value="female">Female</option><option value="other">Other</option></select></div>
               <div>
                 <label className="text-xs font-semibold text-slate-500 mb-1 block">Phone / WhatsApp Number:</label>
                 <input
@@ -4561,6 +4539,7 @@ function LibraryView() {
                 />
               </div>
 
+              {!editingId&&!rejoiningStudent&&["male","female"].includes(form.gender)&&<label className="flex items-start gap-2 rounded-xl border border-emerald-100 bg-emerald-50 p-3 text-xs text-slate-800"><input type="checkbox" checked={welcomeOptIn} onChange={e=>setWelcomeOptIn(e.target.checked)} className="mt-0.5"/><span><strong>Send WhatsApp welcome + group invitation</strong><span className="block mt-1">Tick only with the student’s consent. Joining a WhatsApp group may reveal their number to other members. Sent after successful admission{isStaff?" and owner approval":""}, if enabled by the owner.</span></span></label>}
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="text-xs font-semibold text-slate-500 mb-1 block">Monthly Fee (₹):</label>

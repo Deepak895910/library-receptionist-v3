@@ -4,7 +4,7 @@ type Entry = {value: unknown; expires: number; timer: ReturnType<typeof setTimeo
 const entries = new Map<string, Entry>();
 let generation = 0;
 let pendingWrites=0;
-const keys = ['students','collect','admission','photo','discount','edit_profile'];
+const keys = ['students','collect','admission','photo','discount','edit_profile','inquiries','inquiry_delete'];
 export function privateCacheScope(role: string, libraryId: string | null, staffId: string | null, permissions: Record<string,unknown> = {}) {
   return JSON.stringify([role,libraryId,staffId,...keys.map(k=>permissions[k]===true)]);
 }

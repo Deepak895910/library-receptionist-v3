@@ -6,10 +6,10 @@ import {createContext,useContext,useEffect,useState,type ReactNode} from 'react'
 const PrivateIdentity=createContext<{role:string;libraryId:string|null;staffId:string|null;cacheScope?:string;cacheReady?:boolean}|null>(null);
 export function usePrivateIdentity(){return useContext(PrivateIdentity);}
 // The server checks the initial route; this also covers cached navigations and resumed PWAs.
-export default function PrivateSessionGate({children,role,libraryId,staffId,permissions}:{children:ReactNode;role:string;libraryId:string|null;staffId:string|null;permissions?:Record<string,unknown>}){
+export default function PrivateSessionGate({children,role,libraryId,staffId,permissions,verifiedAt}:{children:ReactNode;role:string;libraryId:string|null;staffId:string|null;permissions?:Record<string,unknown>;verifiedAt?:number}){
  const [unavailable,setUnavailable]=useState(false);
  const scope=privateCacheScope(role,libraryId,staffId,permissions);
- const [verifiedScope,setVerifiedScope]=useState<string|null>(null);
+ const [verifiedScope,setVerifiedScope]=useState<string|null>(()=>verifiedAt&&Math.abs(Date.now()-verifiedAt)<5000?scope:null);
 
  useEffect(()=>{
   let alive=true,busy=false,hadFailure=false;
@@ -36,9 +36,9 @@ export default function PrivateSessionGate({children,role,libraryId,staffId,perm
   const visible=()=>{if(document.visibilityState==='visible')void check();};
   const invalidate=()=>clearPrivateMemory();
   window.addEventListener('v3-request-changed',invalidate,true);window.addEventListener('staff-collection-changed',invalidate,true);
-  void check();const interval=window.setInterval(visible,60000);
+  const first=window.setTimeout(check,verifiedAt&&Math.abs(Date.now()-verifiedAt)<5000?1200:0);const interval=window.setInterval(visible,60000);
   document.addEventListener('visibilitychange',visible);window.addEventListener('focus',visible);window.addEventListener('online',visible);window.addEventListener('pageshow',visible);
-  return()=>{alive=false;window.removeEventListener('v3-request-changed',invalidate,true);window.removeEventListener('staff-collection-changed',invalidate,true);window.clearInterval(interval);document.removeEventListener('visibilitychange',visible);window.removeEventListener('focus',visible);window.removeEventListener('online',visible);window.removeEventListener('pageshow',visible);};
- },[role,libraryId,staffId,scope]);
+  return()=>{alive=false;window.removeEventListener('v3-request-changed',invalidate,true);window.removeEventListener('staff-collection-changed',invalidate,true);window.clearTimeout(first);window.clearInterval(interval);document.removeEventListener('visibilitychange',visible);window.removeEventListener('focus',visible);window.removeEventListener('online',visible);window.removeEventListener('pageshow',visible);};
+ },[role,libraryId,staffId,scope,verifiedAt]);
  return <><PrivateIdentity.Provider value={{role,libraryId,staffId,cacheScope:scope,cacheReady:verifiedScope===scope&&!unavailable}}><div hidden={unavailable}>{children}{role!=='admin'&&<V3Notifications/>}</div></PrivateIdentity.Provider>{unavailable&&<div role="status" className="min-h-screen flex items-center justify-center p-6 text-center"><div><p className="font-bold">Connection unavailable or session verification pending.</p><p className="text-sm">Your login has not been cleared. Reconnect to continue.</p><button className="mt-4 rounded-lg border px-4 py-2" onClick={()=>window.location.reload()}>Retry</button></div></div>}</>;
 }

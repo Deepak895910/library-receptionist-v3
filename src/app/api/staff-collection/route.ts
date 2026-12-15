@@ -1,18 +1,10 @@
 import {NextRequest} from 'next/server';
-import {actor,db,json,today} from '@/lib/staff-auth';
-import {collectionSummary} from '@/lib/staff-collection';
+import {COOKIE,db,json,tokenHash} from '@/lib/staff-auth';
 export const runtime='nodejs';
 export const dynamic='force-dynamic';
 export async function GET(r:NextRequest){try{
- const a=await actor(r);if(!a)return json({error:'Login required'},401);
- if(a.role!=='staff'||!a.library_id||!a.staff_id)return json({error:'Staff only'},403);
- const s=db(),lib=a.library_id,staff=a.staff_id;
- // actor() already verifies active staff, current credentials and library on every request.
- // Keep row scope on the server: neither query parameters nor client storage determine identity.
- async function read(table:string,fields:string){const out:any[]=[];for(let start=0;;start+=500){const {data,error}=await s.from(table).select(fields).eq('library_id',lib).eq('staff_id',staff).order('id').range(start,start+499);if(error)throw error;out.push(...(data||[]));if(!data||data.length<500)return out;}}
- const [payments,admissions,handovers]=await Promise.all([
- read('staff_payment_requests_v3','id,cash,online,status,payment_date'),
- read('staff_admission_requests_v3','id,initial_cash,initial_online,status,initial_payment_date'),
- read('cash_handovers_v3','id,amount,status')]);
- return json(collectionSummary(today(),payments,admissions,handovers));
+ const h=tokenHash(r.cookies.get(COOKIE)?.value);if(!h)return json({error:'Login required'},401);
+ const {data,error}=await db().rpc('v3_fast_collection',{p_token_hash:h});
+ if(error)throw error;if(!data)return json({error:'Staff login required'},403);
+ return json(data);
 }catch{return json({error:'Collection summary unavailable. Please refresh.'},503);}}

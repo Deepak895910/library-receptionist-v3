@@ -9,5 +9,5 @@ export default async function PrivateLayout({children}:{children:ReactNode}){
  const token=(await cookies()).get(COOKIE)?.value;
  const a=await actorFromToken(token).catch(()=>null);
  if(!a||!['admin'].includes(a.role))redirect('/');
- return <PrivateSessionGate role={a.role} libraryId={a.library_id} staffId={a.staff_id}>{children}</PrivateSessionGate>;
+ return <PrivateSessionGate verifiedAt={Date.now()} role={a.role} libraryId={a.library_id} staffId={a.staff_id}>{children}</PrivateSessionGate>;
 }

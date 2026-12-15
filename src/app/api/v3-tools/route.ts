@@ -1,6 +1,7 @@
 import {NextRequest,after} from 'next/server';
 import {actorContext,db,json,sameOrigin,uuid,COOKIE,hash} from '@/lib/staff-auth';
 import {flushV3Push,validPushEndpoint,pushPublicKey} from '@/lib/v3-push';
+import {sendHoldNotice} from '@/lib/hold-whatsapp';
 import {isMessagingLibrary} from '@/lib/whatsapp-server';
 export const runtime='nodejs'; export const dynamic='force-dynamic';
 const date=(x:unknown)=>typeof x==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(x);
@@ -45,11 +46,11 @@ export async function POST(r:NextRequest){if(!sameOrigin(r))return json({error:'
  if(b.action==='hold'||b.action==='resume'){
   if(!owner&&ctx?.permissions.students!==true)return json({error:'Student permission required'},403);
   if(!uuid(b.student)||typeof b.reason!=='string'||!b.reason.trim()||b.reason.length>500||b.expectedReturn&&!date(b.expectedReturn)||b.seat&&(typeof b.seat!=='string'||b.seat.length>50))return json({error:'Invalid hold details'},400);
-  const {data,error}=await s.rpc('v3_request_hold',{p_lib:lib,p_student:b.student,p_staff:owner?null:a.staff_id,p_kind:b.action,p_reason:b.reason.trim(),p_return:b.expectedReturn||null,p_pause:b.pause===true,p_seat:b.seat||null,p_actor:a.name});if(error)return json({error:error.message},400);after(()=>flushV3Push(lib));return json({success:true,id:data,pending:!owner});
+  const {data,error}=await s.rpc('v7_request_hold',{p_lib:lib,p_student:b.student,p_staff:owner?null:a.staff_id,p_kind:b.action,p_reason:b.reason.trim(),p_return:b.expectedReturn||null,p_pause:b.pause===true,p_seat:b.seat||null,p_actor:a.name,p_whatsapp_opt_in:b.whatsappOptIn===true});if(error)return json({error:error.message},400);if(owner&&uuid(data))after(async()=>{try{await sendHoldNotice(s,lib,data);}catch{}});after(()=>flushV3Push(lib));return json({success:true,id:data,pending:!owner});
  }
  if(b.action==='decideHold'){
   if(!owner||!uuid(b.id)||typeof b.approve!=='boolean')return json({error:'Owner only'},403);
-  const {error}=await s.rpc('v3_decide_hold',{p_lib:lib,p_id:b.id,p_approve:b.approve,p_note:String(b.note||'').slice(0,500),p_actor:a.name});if(error)return json({error:error.message},400);after(()=>flushV3Push(lib));return json({success:true});
+  const {error}=await s.rpc('v3_decide_hold',{p_lib:lib,p_id:b.id,p_approve:b.approve,p_note:String(b.note||'').slice(0,500),p_actor:a.name});if(error)return json({error:error.message},400);if(b.approve)after(async()=>{try{await sendHoldNotice(s,lib,b.id);}catch{}});after(()=>flushV3Push(lib));return json({success:true});
  }
  return json({error:'Unknown action'},400);
 }catch{return json({error:'Request failed; check connection and migration'},503);}}

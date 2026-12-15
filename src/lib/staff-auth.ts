@@ -2,7 +2,6 @@ import 'server-only';
 import {createClient} from '@supabase/supabase-js';
 import {createHash, randomBytes, scrypt, scryptSync, timingSafeEqual} from 'node:crypto';
 import {NextRequest, NextResponse} from 'next/server';
-import {isActiveLibrary} from '@/lib/whatsapp-server';
 export const COOKIE='lib_staff_auth_v1';
 export type Actor={role:'owner'|'staff'|'admin'; library_id:string|null; staff_id:string|null; name:string};
 export function db(){const url=process.env.NEXT_PUBLIC_SUPABASE_URL;const key=process.env.SUPABASE_SERVICE_ROLE_KEY;if(!url||!key||key.startsWith('sb_publishable_'))throw Error('Server Supabase key missing');if(url!=='https://ledcmfbaoubtyouewwty.supabase.co'||process.env.STAFF_V3_TEST_SUPABASE_URL!==url)throw Error('Staging database not explicitly configured');return createClient(url,key,{auth:{persistSession:false,autoRefreshToken:false}});}
@@ -24,37 +23,14 @@ export function sameOrigin(r:NextRequest,header='x-library-app'){
  const origin=r.headers.get('origin');return !origin||origin===r.nextUrl.origin;
 }
 type ActorContext={actor:Actor; permissions:Record<string,unknown>; library:{id:string;name:string;plan_status:string;expiry_date:string;seats_config:string|null;logo_url:string|null}|null};
+export type VerifiedContext=ActorContext;
+export const tokenHash=(token:string|undefined)=>token&&/^[a-f0-9]{64}$/.test(token)?hash(token):null;
 export async function actorContextFromToken(token:string|undefined):Promise<ActorContext|null>{
- if(!token||!/^[a-f0-9]{64}$/.test(token))return null;
- const s=db();const {data,error}=await s.from('app_sessions_v3').select('role,library_id,staff_id,name,credential_fingerprint').eq('token_hash',hash(token)).gt('expires_at',new Date().toISOString()).maybeSingle();
- if(error)throw Error('Session lookup unavailable');
- if(!data||!['owner','staff','admin'].includes(data.role))return null;
- let permissions:Record<string,unknown>={};let library:ActorContext['library']=null;
- if(data.role==='admin'){
-   const {data:admin,error:e}=await s.from('admin_users').select('password').eq('username',data.name).maybeSingle();
-   if(e)throw Error('Account lookup unavailable');
-   const fp=accountFingerprint(admin?.password);if(!fp||fp!==data.credential_fingerprint||data.library_id||data.staff_id)return null;
- }else{
-   if(!uuid(data.library_id))return null;
-   if(data.role==='staff'&&!uuid(data.staff_id))return null;
-   const [libraryResult,staffResult]=await Promise.all([
-     s.from('libraries').select('id,name,plan_status,expiry_date,password,seats_config,logo_url').eq('id',data.library_id).maybeSingle(),
-     data.role==='staff'?s.from('library_staff_v3').select('active,name,password_hash,permissions').eq('id',data.staff_id).eq('library_id',data.library_id).maybeSingle():Promise.resolve(null)
-   ]);
-   const {data:lib,error:e}=libraryResult;
-   if(e)throw Error('Library lookup unavailable');
-   if(!lib||!isActiveLibrary(lib))return null;
-   library={id:lib.id,name:lib.name,plan_status:lib.plan_status,expiry_date:lib.expiry_date,seats_config:lib.seats_config,logo_url:lib.logo_url};
-   if(data.role==='owner'){
-     const fp=accountFingerprint(lib.password);if(!fp||fp!==data.credential_fingerprint||data.staff_id)return null;data.name=lib.name;
-   }else{
-     if(!uuid(data.staff_id))return null;
-     if(!staffResult)return null;const {data:staff,error:se}=staffResult;
-     if(se)throw Error('Staff lookup unavailable');
-     if(!staff?.active||typeof staff.password_hash!=='string'||hash(staff.password_hash)!==data.credential_fingerprint)return null;data.name=staff.name;permissions=staff.permissions||{};
-   }
- }
- return {actor:{role:data.role,library_id:data.library_id,staff_id:data.staff_id,name:data.name},permissions,library};
+ const h=tokenHash(token);if(!h)return null;
+ const {data,error}=await db().rpc('v3_fast_context',{p_token_hash:h});
+ if(error)throw Error('Session lookup unavailable; check latest V3 migration');
+ if(!data||!data.actor||!['owner','staff','admin'].includes(data.actor.role))return null;
+ return data as ActorContext;
 }
 export async function actorFromToken(token:string|undefined):Promise<Actor|null>{return (await actorContextFromToken(token))?.actor||null;}
 export async function actorContext(r:NextRequest){return actorContextFromToken(r.cookies.get(COOKIE)?.value);}

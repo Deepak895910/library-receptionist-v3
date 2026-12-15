@@ -1,0 +1,69 @@
+LIBRARY RECEPTIONIST V3 — SPEED, INQUIRY AND WHATSAPP SETTINGS
+Base: Library-V3-Latest.zip (c80b810fba746a85aeceb2462c67b6ac0dc4379d).
+Patch only: changed files, one additive SQL migration, this guide.
+Do not apply to the old app or old Supabase project.
+
+ORDER
+1. Back up the NEW V3 database and confirm Vercel uses that database.
+2. In the NEW V3 Supabase SQL Editor, run V3-SPEED-INQUIRY-WHATSAPP.sql
+   in one execution. It requires the previous V3-FINAL-UPDATE.sql and V3
+   admission/security migrations. Do not run a fresh setup or re-import
+   existing data. Existing library records and passwords are preserved.
+3. On Windows PowerShell, cd C:\Users\MYPC\Desktop\library-live-update
+   git branch --show-current
+   git remote -v
+   Confirm branch receptionist-v3 and v3 remote library-receptionist-v3.
+   Back up local edits and verify they are compatible with this patch.
+   Expand-Archive -Path "$env:USERPROFILE\Downloads\Library-V3-Speed-Inquiry-WhatsApp-Patch.zip" -DestinationPath . -Force
+   npm run build
+4. Run npm run dev and test owner and receptionist login, Students, Seats,
+   Inquiry create/edit/delete, Payments, Staff, Approvals, and Hold/Resume.
+   Keep the legacy deployment running during V3 testing. No npm ci is
+   necessary if dependencies are already installed and match the lockfile.
+5. After testing:
+   git status --short
+   git add -- src public V3-SPEED-INQUIRY-WHATSAPP.sql V3-SPEED-UPDATE-START-HERE.txt
+   git diff --cached --name-only
+   git commit -m "Optimize V3 dashboard and add inquiry and WhatsApp controls"
+   git push v3 receptionist-v3:main
+   Never push to origin or old-origin for this change.
+   Verify Vercel production is connected to the NEW V3 repo and branch main.
+
+CHANGES
+- Login account lookup / throttle combined. Session checks happen on each
+  protected API request via one database RPC; password hashing and roles retained.
+- Single data snapshot for dashboard; single staff workspace RPC; database
+  collection aggregation; lazy inquiry and feedback reads; notification delay;
+  45-second dashboard metadata polling; signed photo batches; initial list
+  renders 40 students, Show more for the rest. Seat occupancy and search
+  still use the full authorized student list. PDF loaded on demand.
+- Private short-lived in-memory cache (not persistent student/finance localStorage).
+- Inquiry in desktop/mobile dashboard: direct create/edit, follow-up/expected
+  joining date, gender, contact, preferred seat/shift and status, conversion on
+  actual admission, separate delete permission. Staff inquiry permission on by
+  default for existing staff without an explicit setting. Admissions, payments
+  and holds still follow their existing approvals. Inquiry saves do not
+  create students or payments.
+- Owner menu > WhatsApp Settings & Group Links. Master switch; separate
+  regular fee receipt, approved staff admission receipt, auto reminder,
+  manual reminder, custom message, inquiry follow-up, hold, resume and
+  welcome/group controls. Existing CRM master status is preserved; hold,
+  resume and welcome start disabled if not already configured. Add actual
+  invite links only for the relevant library. New inquiry/welcome/hold
+  messaging requires recorded consent. No messages are sent by migration.
+  Auto reminders still depend on deployment cron configuration. Keep V3 live
+  cron disabled while legacy app sends reminders; prevent duplicate reminders.
+  Background sends are best-effort; submitted does not prove delivery.
+  No automatic retries for unclear WhatsApp delivery.
+- Same existing brand assets resized to actual PWA icon sizes.
+
+LOCAL VALIDATION (synthetic data, no live database or WhatsApp calls)
+- Next.js 16.5.2 production build passed.
+- PGlite (PostgreSQL engine) migrations: fresh base + V3 final + new migration
+  twice, passed; owner/staff context, cross-tenant isolation, SQL privileges,
+  revoked staff session, direct inquiry and conversion, approved/rejected
+  admissions, initial payment totals, owner/staff staff workspace,
+  welcome job, per-type settings and hold/resume message queue checks passed.
+- No deployment and no real-world performance/CRM delivery measurement.
+  Vercel and Supabase region/network/cold start still affect live speed.
+  Inspect /api/library-dashboard Server-Timing in browser Network to measure.

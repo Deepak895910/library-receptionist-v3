@@ -10,5 +10,5 @@ export default async function PrivateLayout({children}:{children:ReactNode}){
  const ctx=await actorContextFromToken(token).catch(()=>null);
  const a=ctx?.actor;
  if(!a||!['owner','staff'].includes(a.role))redirect('/');
- return <PrivateSessionGate role={a.role} libraryId={a.library_id} staffId={a.staff_id} permissions={ctx!.permissions}>{children}</PrivateSessionGate>;
+ return <PrivateSessionGate verifiedAt={Date.now()} role={a.role} libraryId={a.library_id} staffId={a.staff_id} permissions={ctx!.permissions}>{children}</PrivateSessionGate>;
 }
