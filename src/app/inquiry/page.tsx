@@ -2,7 +2,7 @@
 
 import { useState, useEffect, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
-import { supabase } from "@/lib/supabase";
+
 
 type Shift = "Morning" | "Evening" | "Full Day" | "Random";
 
@@ -59,12 +59,7 @@ function InquiryContent() {
         setLoadingLib(false);
         return;
       }
-      const { data } = await supabase
-        .from("libraries")
-        .select("name, phone")
-        .eq("id", libId)
-        .maybeSingle();
-
+      const info=await fetch('/api/public-form?id='+encodeURIComponent(libId)).then(r=>r.json()).catch(()=>null);const data=info?.library;
       if (data) {
         setLibName(data.name || "Library Management");
         setLibPhone(data.phone || "9301530783");
@@ -89,41 +84,9 @@ function InquiryContent() {
 
     setSubmitting(true);
     try {
-      const { data: insertedInq, error: inqErr } = await supabase
-        .from("inquiries")
-        .insert([
-          {
-            library_id: libId,
-            name: name.trim(),
-            phone: cleanPhone,
-            interested_shift: shift,
-            notes: notes.trim(),
-            status: "pending",
-          },
-        ])
-        .select("id")
-        .single();
-
-      if (inqErr) throw inqErr;
-      if (insertedInq) {
-        setInquiryId(insertedInq.id);
-      }
-
-      // Public form saves inquiry only. Staff can contact opted-in leads from the dashboard.
-      const { data: libData } = await supabase
-        .from("libraries")
-        .select("seats_config")
-        .eq("id", libId)
-        .maybeSingle();
-
-      const allSeats = parseCustomSeats(libData?.seats_config || "A1-A25, B1-B25");
-
-      const { data: activeStudents } = await supabase
-        .from("students")
-        .select("seat_no, shift, status")
-        .eq("library_id", libId)
-        .neq("status", "left");
-
+      const r=await fetch('/api/public-form',{method:'POST',headers:{'Content-Type':'application/json','x-library-app':'1'},body:JSON.stringify({action:'inquiry',library_id:libId,name,phone:cleanPhone,shift,notes})});const insertedInq=await r.json();if(!r.ok)throw Error(insertedInq.error);setInquiryId(insertedInq.id);
+      const info=await fetch('/api/public-form?id='+encodeURIComponent(libId)).then(r=>r.json());
+      const allSeats=parseCustomSeats(info.library?.seats_config||'A1-A25, B1-B25');const activeStudents=info.seats||[];
       const bookedSet = new Set(
         (activeStudents || [])
           .filter((s: any) => {
@@ -156,13 +119,7 @@ function InquiryContent() {
         ? `${notes} | Interested Seat: #${seatNo}`
         : `Interested Seat: #${seatNo}`;
 
-      await supabase
-        .from("inquiries")
-        .update({
-          interested_seat: seatNo,
-          notes: updatedNotes,
-        })
-        .eq("id", inquiryId);
+      const r=await fetch('/api/public-form',{method:'POST',headers:{'Content-Type':'application/json','x-library-app':'1'},body:JSON.stringify({action:'seat',library_id:libId,id:inquiryId,seat:seatNo,notes:updatedNotes})});if(!r.ok)throw Error('Seat preference not saved');
 
     } catch (err) {
       console.warn("Seat interest update error:", err);

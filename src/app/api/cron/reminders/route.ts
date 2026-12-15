@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { supabase } from "@/lib/supabase";
+import { db } from "@/lib/staff-auth";
 import { sendCrm, normalizeIndianPhone, equalSecret, isMessagingLibrary } from "@/lib/whatsapp-server";
 
 export const maxDuration = 250;
@@ -72,6 +72,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({success:false,error:"Unauthorized"},{status:401});
   }
   try {
+    const supabase=db();
     const { searchParams } = new URL(request.url);
     const isLive = searchParams.get("live") === "true";
     const isDryRun = !isLive;
@@ -127,7 +128,11 @@ export async function GET(request: NextRequest) {
     const auditLogs: any[] = [];
     const reportDispatchedList: Array<{ name: string; phone: string; type: string; days: number }> = [];
 
+    const {data:pendingPayments,error:pendingErr}=await supabase.from('staff_payment_requests_v3').select('student_id').eq('library_id',targetLibraryId).eq('status','pending');
+    if(pendingErr)return NextResponse.json({success:false,error:'Cannot verify pending payment approvals; reminders not sent'},{status:503});
+    const pendingIds=new Set((pendingPayments||[]).map(row=>row.student_id));
     for (const student of (students as any[])) {
+      if(pendingIds.has(student.id))continue;
       const balance = Number(student.balance_due || 0);
 
       // RULE 0: INDIVIDUAL REMINDER PAUSE

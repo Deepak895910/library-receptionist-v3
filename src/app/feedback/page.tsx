@@ -2,7 +2,7 @@
 
 import { useState, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
-import { supabase } from "@/lib/supabase";
+
 
 function FeedbackForm() {
   const searchParams = useSearchParams();
@@ -25,17 +25,8 @@ function FeedbackForm() {
     }
     setLoading(true);
 
-    const { error } = await supabase.from("library_feedbacks").insert([
-      {
-        library_id: libId,
-        student_name: fullName.trim(),
-        phone: phoneNumber.trim(),
-        seat_no: seatNumber.trim().toUpperCase(),
-        rating,
-        category,
-        message: description.trim(),
-      },
-    ]);
+    const r=await fetch('/api/public-form',{method:'POST',headers:{'Content-Type':'application/json','x-library-app':'1'},body:JSON.stringify({action:'feedback',library_id:libId,name:fullName,phone:phoneNumber,seat:seatNumber,rating,category,message:description})}).catch(()=>null);
+    const error=r?.ok?null:{message:'Unable to submit feedback'};
 
     setLoading(false);
     if (!error) {

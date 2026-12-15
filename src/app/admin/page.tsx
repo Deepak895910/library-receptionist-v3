@@ -17,12 +17,6 @@ interface Library {
   password?: string;
 }
 
-function getCookie(name: string) {
-  if (typeof document === "undefined") return null;
-  const match = document.cookie.match(new RegExp("(^| )" + name + "=([^;]+)"));
-  return match ? match[2] : null;
-}
-
 export default function SuperAdminDashboard() {
   const router = useRouter();
   const [isAuthorized, setIsAuthorized] = useState<boolean | null>(null);
@@ -46,31 +40,15 @@ export default function SuperAdminDashboard() {
 
   // Direct Link Protection: Agar admin login nahi hai toh homepage par fek do
   useEffect(() => {
-    const cookieAuth = getCookie("admin_authenticated");
-    const sessionAuth = sessionStorage.getItem("admin_authenticated") || localStorage.getItem("admin_authenticated");
-
-    if (cookieAuth !== "true" && sessionAuth !== "true") {
-      router.replace("/");
-      return;
-    }
-
-    setIsAuthorized(true);
+    fetch('/api/app-auth',{cache:'no-store'}).then(async r=>{if(r.status===401||r.status===403){router.replace('/');return;}if(!r.ok)return;if((await r.json()).actor.role!=='admin'){router.replace('/');return;}setIsAuthorized(true);}).catch(()=>{});
   }, [router]);
-
-  const handleAdminLogout = () => {
-    if (typeof window !== "undefined") {
-      document.cookie = "admin_authenticated=; path=/; max-age=0";
-      sessionStorage.removeItem("admin_authenticated");
-      localStorage.removeItem("admin_authenticated");
-    }
-    router.replace("/");
-  };
+  const handleAdminLogout = async () => {try{const r=await fetch('/api/app-auth',{method:'POST',headers:{'Content-Type':'application/json','x-library-app':'1'},body:JSON.stringify({logout:true})});if(!r.ok)throw Error();sessionStorage.clear();window.location.replace('/');}catch{alert('Logout could not be confirmed. Reconnect and retry.');}};
 
   const fetchLibraries = async () => {
     setLoading(true);
     const { data, error } = await supabase
       .from("libraries")
-      .select("*")
+      .select("id,name,owner_name,phone,city,plan_status,total_seats,monthly_charge,expiry_date")
       .order("created_at", { ascending: false });
 
     if (!error && data) {
@@ -113,7 +91,7 @@ export default function SuperAdminDashboard() {
       name: lib.name,
       owner_name: lib.owner_name,
       phone: lib.phone,
-      password: lib.password || "123456",
+      password: "",
       city: lib.city,
       total_seats: lib.total_seats,
       monthly_charge: lib.monthly_charge,
@@ -157,13 +135,14 @@ export default function SuperAdminDashboard() {
   const handleSaveLibrary = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanPhone = form.phone.replace(/\D/g, "").slice(-10);
+    if((!editingId||form.password.trim())&&form.password.trim().length<12){alert("Use a library password of at least 12 characters.");return;}
 
     if (editingId) {
       const payload: any = {
         name: form.name.trim(),
         owner_name: form.owner_name.trim(),
         phone: cleanPhone,
-        password: form.password.trim(),
+        ...(form.password.trim()?{password:form.password.trim()}:{}),
         city: form.city.trim(),
         total_seats: Number(form.total_seats),
         monthly_charge: Number(form.monthly_charge),
@@ -179,8 +158,9 @@ export default function SuperAdminDashboard() {
         .eq("id", editingId);
 
       if (!error) {
+        const {password: _password, ...publicPayload}=payload;
         setLibraries((prev) =>
-          prev.map((lib) => (lib.id === editingId ? { ...lib, ...payload } : lib))
+          prev.map((lib) => (lib.id === editingId ? { ...lib, ...publicPayload } : lib))
         );
         setShowModal(false);
       } else {
@@ -198,7 +178,7 @@ export default function SuperAdminDashboard() {
             name: form.name.trim(),
             owner_name: form.owner_name.trim(),
             phone: cleanPhone,
-            password: form.password.trim() || "123456",
+            password: form.password.trim(),
             city: form.city.trim(),
             total_seats: Number(form.total_seats),
             monthly_charge: Number(form.monthly_charge),
@@ -206,7 +186,7 @@ export default function SuperAdminDashboard() {
             expiry_date,
           },
         ])
-        .select();
+        .select("id,name,owner_name,phone,city,plan_status,total_seats,monthly_charge,expiry_date");
 
       if (!error && data) {
         setLibraries([data[0] as Library, ...libraries]);
@@ -328,7 +308,7 @@ export default function SuperAdminDashboard() {
                         </td>
                         <td className="py-4 px-6">
                           <span className="bg-slate-900 border border-slate-700 px-2.5 py-1 rounded-lg text-xs font-mono text-emerald-400">
-                            🔑 {lib.password || "123456"}
+                            🔒 Hidden
                           </span>
                         </td>
                         <td className="py-4 px-6 font-mono text-xs">
@@ -436,10 +416,12 @@ export default function SuperAdminDashboard() {
                   <div>
                     <label className="text-xs text-emerald-400 uppercase font-semibold">Login Password</label>
                     <input
-                      required
+                      required={!editingId}
+                      type="password"
+                      minLength={12}
                       value={form.password}
                       onChange={(e) => setForm({ ...form, password: e.target.value })}
-                      placeholder="e.g. 123456"
+                      placeholder={editingId?"Leave blank to keep current password":"12+ characters"}
                       className="w-full mt-1 p-2 rounded-xl bg-slate-900 border border-emerald-500/50 text-white text-sm outline-none focus:border-emerald-500 font-mono"
                     />
                   </div>

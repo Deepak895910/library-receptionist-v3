@@ -1,0 +1,6 @@
+Combined source validation
+- 30 TypeScript files: transpilation syntax and local @/ imports checked, zero errors.
+- Password migration script: Node syntax check passed.
+- Full npm installation attempted offline; unavailable zod-validation-error package prevented install (ENOTCACHED). Full TypeScript type-check and Next.js build not performed.
+- Database migrations and the combined fresh setup are not executed in this environment. Browser, API integration, cross-tenant and mobile tests pending.
+- No actual .env.local, Git metadata, node_modules or production secrets included.

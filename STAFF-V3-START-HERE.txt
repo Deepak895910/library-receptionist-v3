@@ -1,0 +1,11 @@
+Receptionist V3 – TEST ONLY (base commit 790353f)
+
+1. Extract these changed files over C:\Users\MYPC\Desktop\library-live-update on receptionist-v3 only.
+2. Run git status and verify changes. Do not push to main or merge.
+3. Create a separate Supabase test project with matching legacy schema. Never run STAFF-V3.sql in the production project.
+4. Run STAFF-V3-PRECHECK.sql in the test project first; check column types and grants.
+5. Apply STAFF-V3.sql in test only after reviewing precheck. It revokes legacy browser table access and changes photo bucket access.
+6. Set test-only .env.local values: NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY, STAFF_V3_TEST_SUPABASE_URL (same test URL). Leave WhatsApp access unconfigured until using a consented test recipient and dedicated test CRM.
+7. npm ci; npm run build; npm run dev. Follow STAFF-V3-SETUP.md for acceptance tests.
+
+Validation here: 19 TS/TSX syntax transpilation checks passed before packaging. npm ci --offline failed (missing package zod-validation-error); no full type check/build or actual Supabase/WhatsApp tests completed. Prior owner/admin credentials remain legacy table-based; server sessions replace browser-trusted auth. Staff passwords hashed. Do not release until test and security review complete.

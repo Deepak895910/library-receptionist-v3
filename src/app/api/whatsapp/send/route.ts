@@ -1,23 +1,28 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { supabase } from '@/lib/supabase';
-import { WA_COOKIE, verifyMessagingSession, parsePayload, sendCrm, isActiveLibrary } from '@/lib/whatsapp-server';
+import { actor, db, sameOrigin } from '@/lib/staff-auth';
+import { isMessagingLibrary, parsePayload, sendCrm, isActiveLibrary } from '@/lib/whatsapp-server';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 90;
 function reply(body: object, status = 200) { return NextResponse.json(body,{status,headers:{'Cache-Control':'no-store'}}); }
 export async function POST(request: NextRequest) {
-  if (request.headers.get('x-library-wa') !== '1' || request.headers.get('sec-fetch-site') === 'cross-site') return reply({error:'Forbidden'},403);
+  if (!sameOrigin(request,'x-library-wa')) return reply({error:'Forbidden'},403);
   if (Number(request.headers.get('content-length') || 0) > 4_000_000) return reply({error:'PDF too large'},413);
   const raw = await request.text();
   if (raw.length > 4_000_000) return reply({error:'PDF too large'},413);
   let body; try { body = JSON.parse(raw); } catch { return reply({error:'Invalid request'},400); }
   const id = body?.libraryId;
-  if (!verifyMessagingSession(request.cookies.get(WA_COOKIE)?.value,id)) return reply({error:'Library login required for WhatsApp'},401);
+  try {
+    const a=await actor(request);
+    if (!a) return reply({error:'Library login required for WhatsApp'},401);
+    if (a.role !== 'owner' || a.library_id !== id || !isMessagingLibrary(id)) return reply({error:'Messaging access denied'},403);
+  } catch { return reply({error:'Library access check unavailable'},503); }
   const payload = parsePayload(body);
   if (!payload) return reply({error:'Invalid number, message or PDF'},400);
   const phone = payload.phone;
   const variants = [phone.slice(2),phone,'+'+phone];
   try {
+    const supabase = db();
     const {data: library, error: libraryError} = await supabase.from('libraries').select('plan_status,expiry_date').eq('id',id).maybeSingle();
     if (libraryError) return reply({error:'Library access check unavailable'},503);
     if (!library || !isActiveLibrary(library)) return reply({error:'Library inactive or expired'},403);

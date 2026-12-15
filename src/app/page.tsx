@@ -2,11 +2,11 @@
 
 import React, { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
-import { supabase } from "@/lib/supabase";
+
 
 export default function LoginPage() {
   const router = useRouter();
-  const [activeTab, setActiveTab] = useState<"library" | "admin">("library");
+  const [activeTab, setActiveTab] = useState<"library" | "admin" | "staff">("library");
 
   // Library Owner Form State
   const [phone, setPhone] = useState("");
@@ -19,90 +19,16 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
 
-  // 🟢 AGAR USER PEHLE SE LOGGED-IN HAI, TOH DIRECT DASHBOARD PAR BHEJO
-  useEffect(() => {
-    if (typeof window !== "undefined") {
-      const activeLibId = localStorage.getItem("active_library_id");
-      const authToken = localStorage.getItem("auth_token");
-      if (activeLibId && authToken === `auth_verified_${activeLibId}`) {
-        router.replace(`/library?id=${activeLibId}`);
-      }
-    }
-  }, [router]);
-
-  // 1. Library Owner Login (Database `libraries` table se check hoga)
-  const handleLibraryLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setErrorMsg("");
-    setLoading(true);
-
-    const cleanPhone = phone.replace(/\D/g, "").slice(-10);
-
-    let data: { id: string };
-    try {
-      const response = await fetch('/api/whatsapp/session', {
-        method: 'POST', credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json', 'X-Library-WA': '1' },
-        body: JSON.stringify({ phone: cleanPhone, password: libPassword }),
-      });
-      const result = await response.json();
-      if (!response.ok || result?.success !== true || typeof result?.libraryId !== 'string') {
-        setErrorMsg(result?.error || 'Library login failed. Please try again.');
-        setLoading(false);
-        return;
-      }
-      data = { id: result.libraryId };
-    } catch {
-      setErrorMsg('Library login server unavailable. Please try again.');
-      setLoading(false);
-      return;
-    }
-
-    // 👉 COOKIE + LOCALSTORAGE + SECURE AUTH TOKEN SET KAREIN
-    if (typeof window !== "undefined") {
-      document.cookie = `active_library_id=${data.id}; path=/; max-age=2592000; SameSite=Lax`;
-      sessionStorage.setItem("active_library_id", data.id);
-      localStorage.setItem("active_library_id", data.id);
-      localStorage.setItem("auth_token", `auth_verified_${data.id}`);
-    }
-
-    setLoading(false);
-    // router.replace use kiya taaki browser history mein login page na bache
-    router.replace(`/library?id=${data.id}`);
-  };
-
-  // 2. Super Admin Login
-  const handleAdminLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setErrorMsg("");
-    setLoading(true);
-
-    const { data, error } = await supabase
-      .from("admin_users")
-      .select("username, password")
-      .eq("username", adminUsername.trim())
-      .maybeSingle();
-
-    if (error || !data) {
-      setLoading(false);
-      setErrorMsg("Database se admin record nahi mila.");
-      return;
-    }
-
-    if (data.password !== adminPin.trim()) {
-      setLoading(false);
-      setErrorMsg("Galat Admin Password! Database wala naya password dalein.");
-      return;
-    }
-
-    if (typeof window !== "undefined") {
-      sessionStorage.setItem("admin_authenticated", "true");
-    }
-
-    setLoading(false);
-    router.replace("/admin");
-  };
-
+  async function handleLogin(e: React.FormEvent) {
+    e.preventDefault();setLoading(true);setErrorMsg("");
+    try {const role=activeTab==='library'?'owner':activeTab;
+      const r=await fetch('/api/app-auth',{method:'POST',headers:{'Content-Type':'application/json','x-library-app':'1'},body:JSON.stringify({role,login:role==='admin'?adminUsername:phone,password:role==='admin'?adminPin:libPassword})});const data=await r.json();if(!r.ok)throw Error(data.error);
+      for(const k of Object.keys(localStorage))if(k.startsWith('lib_full_cache_'))localStorage.removeItem(k);
+      localStorage.removeItem('auth_token');localStorage.removeItem('active_library_id');sessionStorage.clear();
+      if(role==='owner'||role==='staff'){localStorage.setItem('active_library_id',data.actor.library_id);router.replace('/library?id='+data.actor.library_id);}else router.replace(role==='admin'?'/admin':'/staff');
+    }catch(e){setErrorMsg(e instanceof Error?e.message:'Login failed');}finally{setLoading(false);}
+  }
+  useEffect(()=>{let alive=true;let busy=false;const restore=async()=>{if(busy||!alive)return;busy=true;try{const r=await fetch('/api/app-auth',{cache:'no-store'});if(!r.ok||!alive)return;const {actor}=await r.json();if(!alive)return;if(actor.role==='owner'||actor.role==='staff'){localStorage.setItem('active_library_id',actor.library_id);router.replace('/library?id='+actor.library_id);}else if(actor.role==='admin')router.replace('/admin');}catch{}finally{busy=false;}};void restore();window.addEventListener('online',restore);return()=>{alive=false;window.removeEventListener('online',restore);};},[router]);
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-center items-center p-4 sm:p-6">
       <div className="max-w-md w-full space-y-6">
@@ -124,7 +50,7 @@ export default function LoginPage() {
         <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 shadow-2xl space-y-6">
           
           {/* Tab Selector */}
-          <div className="grid grid-cols-2 p-1 bg-slate-950 rounded-2xl border border-slate-800">
+          <div className="grid grid-cols-3 p-1 bg-slate-950 rounded-2xl border border-slate-800">
             <button
               type="button"
               onClick={() => { setActiveTab("library"); setErrorMsg(""); }}
@@ -147,6 +73,7 @@ export default function LoginPage() {
             >
               Super Admin
             </button>
+            <button type="button" onClick={()=>{setActiveTab('staff');setErrorMsg('');}} className={`py-2 text-xs font-semibold rounded-xl ${activeTab==='staff'?'bg-blue-600 text-white':'text-slate-400'}`}>Receptionist</button>
           </div>
 
           {/* Error Message */}
@@ -157,8 +84,8 @@ export default function LoginPage() {
           )}
 
           {/* Library Owner Login Form */}
-          {activeTab === "library" ? (
-            <form onSubmit={handleLibraryLogin} className="space-y-4">
+          {activeTab !== "admin" ? (
+            <form onSubmit={handleLogin} className="space-y-4">
               <div>
                 <label className="text-xs uppercase font-semibold text-slate-400 tracking-wider">
                   Registered Phone Number
@@ -197,7 +124,7 @@ export default function LoginPage() {
               </button>
             </form>
           ) : (
-            <form onSubmit={handleAdminLogin} className="space-y-4">
+            <form onSubmit={handleLogin} className="space-y-4">
               <div>
                 <label className="text-xs uppercase font-semibold text-slate-400 tracking-wider">
                   Admin Username

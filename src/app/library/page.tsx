@@ -3,13 +3,14 @@
 import { useMemo, useState, useEffect, Suspense, useRef } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
-import jsPDF from "jspdf";
+import StaffCollectionCard from "@/components/staff-collection-card";
+import {makeReceipt} from "@/lib/receipt-v3";
 import { sendLibraryWhatsApp as sendWhatsAppAlert, clearMessagingSession } from "@/lib/whatsapp-client";
 
 type Shift = "Morning" | "Evening" | "Full Day" | "Random";
 type Status = "Paid" | "Due Today" | "Overdue" | "Left";
 type Filter = "all" | "due" | "overdue" | "paid" | "left" | "custom";
-type PaymentMode = "Cash" | "UPI/Online";
+type PaymentMode = "Cash" | "UPI/Online" | "Cash + Online";
 type DashboardTab = "students" | "seats" | "inquiries" | "feedbacks" | "payments";
 type PaymentDatePreset = "today" | "yesterday" | "this_week" | "last_week" | "this_month" | "last_month" | "this_year" | "last_year" | "all_time" | "custom";
 type PaymentModeFilter = "all" | "cash" | "online";
@@ -31,6 +32,7 @@ type Student = {
   pendingMonths: number;
   balanceDue?: number;
   reminderPauseUntil?: string | null;
+  gender?: string | null;
   photoPath?: string | null;
   photoUrl?: string | null;
 };
@@ -66,6 +68,11 @@ type PaymentRecord = {
   student_id?: string;
   student_name?: string | null;
   seat_no?: string | null;
+  cash_amount?: number | null;
+  online_amount?: number | null;
+  remaining_due?: number | null;
+  staff_request_id?: string | null;
+  collected_by?: string | null;
   amount_paid: number;
   months_count: number;
   payment_mode: string;
@@ -104,7 +111,7 @@ function formatINR(amount: number) {
   return new Intl.NumberFormat("en-IN", {
     style: "currency",
     currency: "INR",
-    maximumFractionDigits: 0,
+    maximumFractionDigits: 2,
   }).format(amount);
 }
 
@@ -218,133 +225,14 @@ function getPaymentDateBounds(
   }
 }
 
+function cashPart(p:PaymentRecord){return p.cash_amount!=null?Number(p.cash_amount):isCashPayment(p.payment_mode)?Number(p.amount_paid):0;}
+function onlinePart(p:PaymentRecord){return p.online_amount!=null?Number(p.online_amount):!isCashPayment(p.payment_mode)?Number(p.amount_paid):0;}
+function paymentLabel(p:PaymentRecord){return cashPart(p)>0&&onlinePart(p)>0?`Cash ₹${cashPart(p)} + Online ₹${onlinePart(p)}`:p.payment_mode;}
 function isCashPayment(mode: string | null | undefined): boolean {
   return (mode || "").trim().toLowerCase() === "cash";
 }
 
-function downloadReceiptPDF(
-  libName: string,
-  ownerName: string,
-  ownerPhone: string,
-  student: Student,
-  amount: number,
-  durationLabel: string,
-  mode: string,
-  paymentDateStr: string = getLocalDateString(),
-  validUntilDateStr?: string
-): string {
-  const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a5" });
-  const receiptNo = `LIB-${Date.now().toString().slice(-6)}`;
-  const dateStr = formatDate(paymentDateStr);
-
-  const validTill = validUntilDateStr
-    ? formatDate(validUntilDateStr)
-    : (() => {
-        const nextDue = new Date(paymentDateStr);
-        nextDue.setMonth(nextDue.getMonth() + 1);
-        return nextDue.toLocaleDateString("en-IN", {
-          day: "numeric",
-          month: "short",
-          year: "numeric",
-        });
-      })();
-
-  doc.setDrawColor(203, 213, 225);
-  doc.setLineWidth(0.8);
-  doc.rect(8, 8, 132, 194, "S");
-
-  doc.setFont("helvetica", "bold");
-  doc.setFontSize(16);
-  doc.setTextColor(15, 23, 42);
-  doc.text((libName || "LIBRARY MANAGEMENT").toUpperCase(), 74, 22, { align: "center" });
-
-  doc.setFont("helvetica", "normal");
-  doc.setFontSize(9);
-  doc.setTextColor(100, 116, 139);
-  doc.text(`Contact: +91 ${ownerPhone || "9301530783"}`, 74, 28, { align: "center" });
-
-  doc.setFont("helvetica", "bold");
-  doc.setFontSize(10);
-  doc.setTextColor(30, 41, 59);
-  doc.text("FEE PAYMENT RECEIPT", 74, 35, { align: "center" });
-
-  doc.setDrawColor(226, 232, 240);
-  doc.line(14, 39, 134, 39);
-
-  doc.setFont("helvetica", "normal");
-  doc.setFontSize(8.5);
-  doc.setTextColor(71, 85, 105);
-  doc.text(`Receipt No: ${receiptNo}`, 14, 46);
-  doc.text(`Payment Date: ${dateStr}`, 14, 52);
-  doc.text(`Status: PAYMENT RECEIVED`, 134, 46, { align: "right" });
-  doc.text(`Payment Mode: ${mode}`, 134, 52, { align: "right" });
-
-  doc.setFillColor(248, 250, 252);
-  doc.rect(14, 57, 120, 26, "F");
-  doc.setDrawColor(226, 232, 240);
-  doc.rect(14, 57, 120, 26, "S");
-
-  doc.setFont("helvetica", "bold");
-  doc.setTextColor(15, 23, 42);
-  doc.text(`Student: ${student.name}`, 18, 64);
-  doc.setFont("helvetica", "normal");
-  doc.setTextColor(71, 85, 105);
-  doc.text(`Phone: +91 ${student.phone}`, 18, 70);
-  doc.text(`Shift: ${student.shift} Shift`, 18, 76);
-
-  const seatLabel =
-    student.shift === "Random" || student.seatNo === "FLOATING"
-      ? "Floating Seat (Unassigned)"
-      : `Seat No: ${student.seatNo}`;
-  doc.setFont("helvetica", "bold");
-  doc.text(seatLabel, 130, 64, { align: "right" });
-
-  doc.setFont("helvetica", "bold");
-  doc.setTextColor(51, 65, 85);
-  doc.text("Description", 14, 93);
-  doc.text("Duration / Plan", 80, 93);
-  doc.text("Amount", 134, 93, { align: "right" });
-  doc.line(14, 96, 134, 96);
-
-  doc.setFont("helvetica", "normal");
-  doc.text("Library Seat Fee Payment", 14, 104);
-  doc.text(`${durationLabel}`, 80, 104);
-  doc.setFont("helvetica", "bold");
-  doc.text(`INR ${amount}`, 134, 104, { align: "right" });
-
-  doc.setFont("helvetica", "normal");
-  doc.setFontSize(8);
-  doc.setTextColor(100, 116, 139);
-  doc.text(`Valid Till: ${validTill}`, 14, 110);
-
-  doc.setFillColor(241, 245, 249);
-  doc.rect(14, 120, 120, 14, "F");
-  doc.setFont("helvetica", "bold");
-  doc.setFontSize(10);
-  doc.setTextColor(15, 23, 42);
-  doc.text("Total Amount Paid:", 18, 129);
-  doc.setTextColor(4, 120, 87);
-  doc.text(`INR ${amount}`, 130, 129, { align: "right" });
-
-  doc.setFont("helvetica", "normal");
-  doc.setFontSize(7.5);
-  doc.setTextColor(100, 116, 139);
-  doc.text("* Fee once paid is non-refundable.", 14, 146);
-  doc.text("* Maintain discipline inside library premises.", 14, 151);
-  doc.text("* Seat change is strictly not allowed.", 14, 156);
-
-  doc.line(90, 172, 132, 172);
-  doc.setFontSize(8);
-  doc.text("Authorized Signatory", 111, 177, { align: "center" });
-  doc.setFont("helvetica", "bold");
-  doc.setTextColor(30, 41, 59);
-  doc.text(ownerName || "Manager", 111, 182, { align: "center" });
-
-  doc.save(`${student.name.replace(/\s+/g, "_")}_Fee_Receipt.pdf`);
-
-  const rawDataUri = doc.output("datauristring");
-  return rawDataUri.split(",")[1];
-}
+function downloadReceiptPDF(libName:string,ownerName:string,ownerPhone:string,student:Student,amount:number,durationLabel:string,mode:string,paymentDateStr=getLocalDateString(),validUntilDateStr?:string,detail?:{cash?:number;online?:number;due?:number;discount?:number;receiptNo?:string;collectedBy?:string}) {return makeReceipt(libName,ownerName,ownerPhone,student,amount,durationLabel,mode,paymentDateStr,validUntilDateStr,detail,true);}
 
 function calculateMonthlyDue(
   joiningDateStr: string,
@@ -415,6 +303,12 @@ function LibraryView() {
   const libId = searchParams.get("id");
 
   const [activeTab, setActiveTab] = useState<DashboardTab>("students");
+  const [role,setRole]=useState<"owner"|"staff">("owner");
+  const [staffPending,setStaffPending]=useState<string[]>([]);
+  const [staffPermissions,setStaffPermissions]=useState<{students?:boolean;collect?:boolean;admission?:boolean;photo?:boolean;discount?:boolean}>({});
+  const isStaff=role==="staff";
+  const canCollect=!isStaff||staffPermissions.collect===true;
+  const canAdmit=!isStaff||staffPermissions.admission===true;
   const [isAuthorized, setIsAuthorized] = useState<boolean | null>(null);
   const [isOnline, setIsOnline] = useState<boolean>(true);
   const [currentLib, setCurrentLib] = useState<LibraryInfo | null>(null);
@@ -426,7 +320,15 @@ function LibraryView() {
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
+  const [genderFilter,setGenderFilter]=useState("all");
+  const paymentRequestId=useRef("");
   const [showModal, setShowModal] = useState(false);
+  const [admissionCash,setAdmissionCash]=useState("0");
+  const [admissionOnline,setAdmissionOnline]=useState("0");
+  const [admissionDiscount,setAdmissionDiscount]=useState("0");
+  const [admissionDiscountReason,setAdmissionDiscountReason]=useState("");
+  const [reservedAdmissions,setReservedAdmissions]=useState<{seat_no:string;shift:string}[]>([]);
+  useEffect(()=>{if(!isAuthorized)return;let active=true;const load=async()=>{try{const r=await fetch('/api/admissions?reserved=1',{cache:'no-store'});if(r.ok){const v=await r.json();if(active)setReservedAdmissions(v.reserved||[]);}}catch{}};void load();const timer=setInterval(load,30000);return()=>{active=false;clearInterval(timer);};},[isAuthorized]);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [formError, setFormError] = useState("");
@@ -448,6 +350,8 @@ function LibraryView() {
 
   // Top Menu Dropdown State
   const [showTopMenu, setShowTopMenu] = useState(false);
+  const [pendingApprovals,setPendingApprovals]=useState(0);
+  useEffect(()=>{if(!isAuthorized||isStaff)return;let alive=true;const refresh=()=>fetch("/api/staff?summary=1",{cache:"no-store"}).then(r=>r.ok?r.json():null).then(v=>{if(alive&&v)setPendingApprovals(Number(v.pending)||0);}).catch(()=>{});refresh();const timer=setInterval(refresh,30000);return()=>{alive=false;clearInterval(timer);};},[isAuthorized,isStaff]);
   const menuRef = useRef<HTMLDivElement>(null);
 
   const [showQrModal, setShowQrModal] = useState(false);
@@ -503,6 +407,11 @@ function LibraryView() {
   const [customDaysCount, setCustomDaysCount] = useState<number>(15);
   const [customAmount, setCustomAmount] = useState<string>("");
   const [isFullSettlement, setIsFullSettlement] = useState<boolean>(false);
+  const [discountAmount,setDiscountAmount]=useState("");
+  const [discountReason,setDiscountReason]=useState("");
+  const [mixedCash,setMixedCash]=useState("");
+  const [mixedOnline,setMixedOnline]=useState("");
+  const [savingFee,setSavingFee]=useState(false);
   const [paymentMode, setPaymentMode] = useState<PaymentMode>("Cash");
   const [collectCustomDate, setCollectCustomDate] = useState<string>(getLocalDateString());
 
@@ -552,6 +461,7 @@ function LibraryView() {
     phone: "",
     shift: "Morning" as Shift,
     monthlyFee: "600",
+    gender: "",
     joiningDate: todayStr,
   });
 
@@ -683,39 +593,21 @@ function LibraryView() {
   const handleLogout = async () => {
     if (!confirm("Kya aap sach me logout karna chahte hain?")) return;
     await clearMessagingSession();
+    try {const r=await fetch("/api/app-auth",{method:"POST",headers:{"Content-Type":"application/json","x-library-app":"1"},body:JSON.stringify({logout:true})});if(!r.ok)throw Error();}catch{alert("Logout could not be confirmed. Reconnect and try again.");return;}
     if (typeof window !== "undefined") {
       localStorage.removeItem("active_library_id");
       localStorage.removeItem("auth_token");
+      for(const k of Object.keys(localStorage))if(k.startsWith("lib_full_cache_"))localStorage.removeItem(k);
       sessionStorage.clear();
       document.cookie = "active_library_id=; path=/; max-age=0;";
     }
-    router.replace("/");
+    window.location.replace("/");
   };
 
   useEffect(() => {
     if (typeof window === "undefined") return;
 
-    const savedId = localStorage.getItem("active_library_id");
-    const authToken = localStorage.getItem("auth_token");
-
-    if (!savedId || !authToken || authToken !== `auth_verified_${savedId}`) {
-      localStorage.removeItem("active_library_id");
-      localStorage.removeItem("auth_token");
-      router.replace("/");
-      return;
-    }
-
-    if (libId && libId !== savedId) {
-      router.replace(`/library?id=${savedId}`);
-      return;
-    }
-
-    if (!libId && savedId) {
-      router.replace(`/library?id=${savedId}`);
-      return;
-    }
-
-    setIsAuthorized(true);
+    fetch('/api/app-auth',{cache:'no-store'}).then(async r=>{if(r.status===401||r.status===403){router.replace('/');return;}if(!r.ok)return;const {actor}=await r.json();if(!['owner','staff'].includes(actor.role)){router.replace('/');return;}setRole(actor.role);localStorage.setItem('active_library_id',actor.library_id);if(libId!==actor.library_id){router.replace('/library?id='+actor.library_id);return;}setIsAuthorized(true);}).catch(()=>{});
   }, [libId, router]);
 
   useEffect(() => {
@@ -787,45 +679,22 @@ function LibraryView() {
     const targetId = libId || (typeof window !== "undefined" ? localStorage.getItem("active_library_id") : null);
     if (!targetId) return;
 
-    const cacheKey = `lib_full_cache_${targetId}`;
-    const cached = localStorage.getItem(cacheKey);
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        if (parsed.currentLib) {
-          setCurrentLib(parsed.currentLib);
-          const savedConfig = parsed.currentLib.seats_config || "A1-A25, B1-B25";
-          setSeatConfigInput(savedConfig);
-          setAllSeatNames(parseCustomSeats(savedConfig));
-          setIsLibraryActive(parsed.currentLib.plan_status !== "inactive");
-        }
-        setStudents(parsed.students || []);
-        setInquiries(parsed.inquiries || []);
-        setExpenses(parsed.expenses || []);
-        setFeedbacks(parsed.feedbacks || []);
-        setLoading(false);
-      } catch (e) {
-        console.error("Cache read failed", e);
-      }
-    }
-
-    if (typeof window !== "undefined" && !navigator.onLine) {
-      setLoading(false);
-      return;
-    }
-
+    const cached = false;
+    for(const k of Object.keys(localStorage))if(k.startsWith('lib_full_cache_'))localStorage.removeItem(k);
     const timeoutPromise = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error("Network timeout")), 4000)
+      setTimeout(() => reject(new Error("Network timeout")), 20000)
     );
 
     try {
+      const staffData = isStaff ? await fetch("/api/staff-dashboard",{cache:"no-store"}).then(async r=>{const v=await r.json();if(!r.ok)throw Error(v.error);return v;}) : null;
+      if(staffData){setStaffPermissions(staffData.permissions);setStaffPending(staffData.pending||[]);}
       const fetchLib = supabase
         .from("libraries")
         .select("*")
         .eq("id", targetId)
         .maybeSingle();
 
-      const { data: libData, error: libErr }: any = await Promise.race([fetchLib, timeoutPromise]);
+      const { data: libData, error: libErr }: any = staffData ? {data:staffData.library,error:null} : await Promise.race([fetchLib, timeoutPromise]);
 
       if (libErr || !libData) {
         if (!cached) router.replace("/");
@@ -858,7 +727,7 @@ function LibraryView() {
         .eq("library_id", selected.id)
         .order("created_at", { ascending: false });
 
-      const { data: stuData }: any = await Promise.race([fetchStudents, timeoutPromise]);
+      const { data: stuData }: any = staffData ? {data:staffData.students} : await Promise.race([fetchStudents, timeoutPromise]);
 
       let formattedStudents: Student[] = [];
       if (stuData) {
@@ -873,6 +742,7 @@ function LibraryView() {
             id: item.id,
             seatNo: item.seat_no || "FLOATING",
             name: item.name,
+            gender: item.gender || null,
             phone: item.phone,
             shift: (item.shift || "Morning") as Shift,
             monthlyFee: Number(item.monthly_fee),
@@ -886,12 +756,13 @@ function LibraryView() {
             pendingMonths: pendingMonths,
             balanceDue: balance,
             photoPath: item.photo_path || null,
+            photoUrl: item.photo_url || null,
             reminderPauseUntil: item.reminder_pause_until || null,
           };
         });
         // Private bucket: generate temporary URLs for the student list/profile.
         const withPhotos = await Promise.all(formattedStudents.map(async (student) => {
-          if (!student.photoPath) return student;
+          if (!student.photoPath||isStaff) return student;
           const { data } = await supabase.storage.from("student-photos").createSignedUrl(student.photoPath, 3600);
           return { ...student, photoUrl: data?.signedUrl || null };
         }));
@@ -899,6 +770,7 @@ function LibraryView() {
         setStudents(formattedStudents);
       }
 
+      if(isStaff){setInquiries([]);setExpenses([]);setFeedbacks([]);return;}
       const { data: inqData } = await supabase
         .from("inquiries")
         .select("*")
@@ -926,18 +798,9 @@ function LibraryView() {
       const finalFeedbacks = (fbData as FeedbackItem[]) || [];
       setFeedbacks(finalFeedbacks);
 
-      localStorage.setItem(
-        cacheKey,
-        JSON.stringify({
-          currentLib: selected,
-          students: formattedStudents,
-          inquiries: finalInquiries,
-          expenses: finalExpenses,
-          feedbacks: finalFeedbacks,
-        })
-      );
     } catch (err) {
-      console.warn("Using instant cache fallback:", err);
+      console.warn("Library data load failed:", err);
+      if(isStaff){setStudents([]);setIsAuthorized(null);router.replace("/");}
     } finally {
       setLoading(false);
     }
@@ -947,7 +810,7 @@ function LibraryView() {
     if (isAuthorized) {
       loadData();
     }
-  }, [isAuthorized, libId]);
+  }, [isAuthorized, libId, role]);
 
   const paymentDateBounds = useMemo(
     () => getPaymentDateBounds(paymentDatePreset, paymentCustomFrom, paymentCustomTo),
@@ -955,7 +818,7 @@ function LibraryView() {
   );
 
   useEffect(() => {
-    if (activeTab !== "payments" || !currentLib?.id) return;
+    if (isStaff || activeTab !== "payments" || !currentLib?.id) return;
 
     let cancelled = false;
     async function loadLibraryPaymentLedger() {
@@ -1001,8 +864,8 @@ function LibraryView() {
 
   const visibleLedgerPayments = useMemo(() => {
     return ledgerPayments.filter((payment) => {
-      if (paymentModeFilter === "cash") return isCashPayment(payment.payment_mode);
-      if (paymentModeFilter === "online") return !isCashPayment(payment.payment_mode);
+      if (paymentModeFilter === "cash") return cashPart(payment)>0;
+      if (paymentModeFilter === "online") return onlinePart(payment)>0;
       return true;
     });
   }, [ledgerPayments, paymentModeFilter]);
@@ -1010,15 +873,12 @@ function LibraryView() {
   const paymentCollectionTotals = useMemo(() => {
     return visibleLedgerPayments.reduce(
       (totals, payment) => {
-        const amount = Number(payment.amount_paid) || 0;
-        if (isCashPayment(payment.payment_mode)) totals.cash += amount;
-        else totals.online += amount;
-        totals.total += amount;
+        const c=paymentModeFilter==='online'?0:cashPart(payment);const o=paymentModeFilter==='cash'?0:onlinePart(payment);totals.cash+=c;totals.online+=o;totals.total+=c+o;
         return totals;
       },
       { cash: 0, online: 0, total: 0 }
     );
-  }, [visibleLedgerPayments]);
+  }, [visibleLedgerPayments,paymentModeFilter]);
 
   function handleExportPaymentHistoryCSV() {
     if (visibleLedgerPayments.length === 0) {
@@ -1031,16 +891,16 @@ function LibraryView() {
     };
     const headers = [
       "Payment Date", "Student Name", "Seat Number", "Amount Paid",
-      "Payment Mode", "Months Count", "Paid Until Date",
+      "Payment Mode", "Months Count", "Paid Until Date", "Cash", "Online", "Remaining Due", "Collected By Staff ID",
     ];
     const rows = visibleLedgerPayments.map((payment) => [
       payment.payment_date,
       payment.student_name || students.find((s) => s.id === payment.student_id)?.name || "Unknown Student",
       payment.seat_no || students.find((s) => s.id === payment.student_id)?.seatNo || "—",
       Number(payment.amount_paid) || 0,
-      payment.payment_mode || "Unknown",
+      paymentLabel(payment) || "Unknown",
       Number(payment.months_count) || 0,
-      payment.paid_until_date || "",
+      payment.paid_until_date || "", cashPart(payment),onlinePart(payment),payment.remaining_due??"",payment.collected_by||"",
     ]);
     const totalRows = [
       ["Cash Total", "", "", paymentCollectionTotals.cash, "", "", ""],
@@ -1146,8 +1006,9 @@ function LibraryView() {
         .map((s) => s.seatNo.trim().toUpperCase())
     );
 
+    reservedAdmissions.forEach(a=>{if(vacantShiftFilter==="All"||a.shift===vacantShiftFilter||a.shift==="Full Day"||vacantShiftFilter==="Full Day")bookedSet.add(a.seat_no.trim().toUpperCase());});
     return allSeatNames.filter((seat) => !bookedSet.has(seat.trim().toUpperCase()));
-  }, [allSeatNames, activeStudents, vacantShiftFilter]);
+  }, [allSeatNames, activeStudents, vacantShiftFilter,reservedAdmissions]);
 
   const dueToday = activeStudents.filter((s) => s.status === "Due Today");
   const overdue = activeStudents.filter((s) => s.status === "Overdue");
@@ -1192,6 +1053,7 @@ function LibraryView() {
       baseList = baseList.filter((s) => s.joiningDate <= customDateTo);
     }
 
+    if(genderFilter!=="all")baseList=baseList.filter(s=>(s.gender||"")===genderFilter);
     const q = query.trim().toLowerCase();
     const matched = !q
       ? baseList
@@ -1215,7 +1077,7 @@ function LibraryView() {
     customFilterShift,
     customDateFrom,
     customDateTo,
-    query,
+    query,genderFilter,
   ]);
 
   function showToast(message: string) {
@@ -1331,6 +1193,7 @@ function LibraryView() {
   }
 
   function openWhatsApp(student: Student) {
+    if(isStaff)return;
     const suggestedDate = new Date();
     suggestedDate.setDate(suggestedDate.getDate() + 2);
     setWhatsAppStudent(student);
@@ -1419,6 +1282,7 @@ function LibraryView() {
           setForm((prev) => ({
             ...prev,
             name: existing.name,
+            gender: existing.gender || "",
             monthlyFee: String(existing.monthlyFee),
             shift: existing.shift,
           }));
@@ -1531,6 +1395,7 @@ function LibraryView() {
       phone: inq.phone,
       shift: inq.interested_shift,
       monthlyFee: "600",
+      gender: "",
       joiningDate: todayStr,
     });
     setActiveTab("students");
@@ -1682,6 +1547,8 @@ function LibraryView() {
   }
 
   function handleOpenAdd(suggestedSeat = "") {
+    if(!canAdmit)return;
+    setAdmissionCash("0");setAdmissionOnline("0");setAdmissionDiscount("0");setAdmissionDiscountReason("");
     setStudentPhotoFile(null);
     setRemoveStudentPhoto(false);
     setEditingId(null);
@@ -1693,6 +1560,7 @@ function LibraryView() {
       phone: "",
       shift: "Morning",
       monthlyFee: "600",
+      gender: "",
       joiningDate: todayStr,
     });
     setFormError("");
@@ -1700,6 +1568,7 @@ function LibraryView() {
   }
 
   function handleOpenEdit(student: Student) {
+    if(isStaff)return;
     setStudentPhotoFile(null);
     setRemoveStudentPhoto(false);
     setEditingId(student.id);
@@ -1711,6 +1580,7 @@ function LibraryView() {
       phone: student.phone,
       shift: student.shift,
       monthlyFee: String(student.monthlyFee),
+      gender: student.gender || "",
       joiningDate: student.joiningDate || todayStr,
     });
     setFormError("");
@@ -1718,6 +1588,7 @@ function LibraryView() {
   }
 
   async function handleMarkLeft(student: Student) {
+    if(isStaff)return;
     if (!checkOnlineStatus()) return;
     if (
       !confirm(
@@ -1740,6 +1611,7 @@ function LibraryView() {
   }
 
   async function handleDelete(id: string, name: string) {
+    if(isStaff)return;
     if (!checkOnlineStatus()) return;
     if (!confirm(`Permanently Delete: Kya aap sach me ${name} ka record poori tarah hatana chahte hain?`))
       return;
@@ -1968,7 +1840,10 @@ function LibraryView() {
   }
 
   function handleOpenCollect(student: Student) {
-    const defaultMonths = Math.max(1, student.pendingMonths);
+    if(!canCollect)return;
+    if(isStaff&&staffPending.includes(student.id)){showToast("Payment already pending owner approval");return;}
+    paymentRequestId.current=crypto.randomUUID();
+    const defaultMonths = (student.balanceDue||0)>0?1:Math.min(12,Math.max(1, student.pendingMonths));
     setCollectStudent(student);
     setDurationMode("months");
     setCollectMonths(defaultMonths);
@@ -1976,14 +1851,16 @@ function LibraryView() {
     const defaultAmt =
       (student.balanceDue || 0) > 0 ? student.balanceDue! : student.monthlyFee * defaultMonths;
     setCustomAmount(String(defaultAmt));
-    setIsFullSettlement(false);
+    setIsFullSettlement(false);setDiscountAmount("");setDiscountReason("");
     setPaymentMode("Cash");
+    setMixedCash("");setMixedOnline("");
 
     // Default to today; the user can still select a different received date.
     setCollectCustomDate(getLocalDateString());
   }
 
   function handleOpenExtend(student: Student) {
+    if(isStaff)return;
     setExtendStudent(student);
     setExtendDays(15);
   }
@@ -2050,6 +1927,7 @@ function LibraryView() {
   }
 
   async function handleOpenHistory(student: Student) {
+    if(isStaff){router.push("/staff");return;}
     setHistoryStudent(student);
     setLoadingHistory(true);
 
@@ -2068,6 +1946,7 @@ function LibraryView() {
   }
 
   async function handleDeletePaymentRecord(recordId: string) {
+    if(paymentHistory.some(p=>p.id===recordId&&p.staff_request_id)){alert("Approved ledger records cannot be deleted here.");return;}
     if (!checkOnlineStatus()) return;
     if (!historyStudent) return;
     if (!confirm("Kya aap sach me is payment entry ko delete karna chahte hain? Isse student ka status recalculate ho jayega.")) return;
@@ -2123,163 +2002,14 @@ function LibraryView() {
   }
 
   async function submitCollectFee(e: React.FormEvent) {
-    e.preventDefault();
-    if (!checkOnlineStatus()) return;
-    if (!collectStudent || !currentLib?.id) return;
-
-    const paymentDateUsed = collectCustomDate || getLocalDateString();
-    let currentTotalReq = 0;
-    let durationLabel = "";
-
-    if (durationMode === "months") {
-      currentTotalReq = collectStudent.monthlyFee * collectMonths;
-      durationLabel = `${collectMonths} Month(s)`;
-    } else {
-      const perDayRate = collectStudent.monthlyFee / 30;
-      currentTotalReq = Math.round(perDayRate * customDaysCount);
-      durationLabel = `${customDaysCount} Days (Custom)`;
-    }
-
-    const totalCollected = Number(customAmount) > 0 ? Number(customAmount) : currentTotalReq;
-
-    const currentOldBalance = Math.max(0, Number(collectStudent.balanceDue) || 0);
-    // The outstanding balance is the unpaid part of the existing cycle.
-    // Do not add another full month for that same cycle.
-    if (currentOldBalance > 0) {
-      currentTotalReq = durationMode === "months"
-        ? currentOldBalance + collectStudent.monthlyFee * Math.max(0, collectMonths - 1)
-        : currentOldBalance + currentTotalReq;
-    }
-    if (!Number.isFinite(totalCollected) || totalCollected <= 0) {
-      alert("Valid payment amount enter karein."); return;
-    }
-    if (totalCollected > currentTotalReq && !isFullSettlement) {
-      alert("Payment due se zyada hai. Advance payment ke liye alag cycle select karein."); return;
-    }
-    const newBalanceDue = isFullSettlement ? 0 : Math.max(0, currentTotalReq - totalCollected);
-
-    const jParts = (collectStudent.joiningDate || todayStr).split("-").map(Number);
-    const joinDay = jParts[2] || 1;
-    const cycleDay = Math.min(31, Math.max(1, Number(collectStudent.billingCycleDay) || joinDay));
-
-    let baseCycleDate;
-    if (collectStudent.lastPaidDate) {
-      const lp = collectStudent.lastPaidDate.split("-").map(Number);
-      baseCycleDate = new Date(lp[0], lp[1] - 1, lp[2] || joinDay);
-    } else {
-      baseCycleDate = new Date(jParts[0], jParts[1] - 1, joinDay);
-    }
-
-    let paidUntilStr = collectStudent.lastPaidDate;
-    if (newBalanceDue === 0) {
-      if (durationMode === "months") {
-        const paidUntil = new Date(baseCycleDate.getFullYear(), baseCycleDate.getMonth() + collectMonths, 1);
-        const maxDays = new Date(paidUntil.getFullYear(), paidUntil.getMonth() + 1, 0).getDate();
-        paidUntil.setDate(Math.min(cycleDay, maxDays));
-        paidUntilStr = getLocalDateString(paidUntil);
-      } else {
-        const paidUntil = new Date(baseCycleDate.getTime());
-        paidUntil.setDate(paidUntil.getDate() + customDaysCount);
-        paidUntilStr = getLocalDateString(paidUntil);
-      }
-    }
-
-    const targetStudent = collectStudent;
-    const chosenMode = paymentMode;
-    const countMonths = durationMode === "months" ? collectMonths : 1;
-
-    // Calculate updated due date text
-    const { dueDateText, status } = calculateMonthlyDue(targetStudent.joiningDate, paidUntilStr);
-
-    const { data: ledgerRow, error: ledgerError } = await supabase.from("fee_payments").insert({
-      library_id: currentLib.id, student_id: targetStudent.id,
-      student_name: targetStudent.name, seat_no: targetStudent.seatNo || "FLOATING",
-      amount_paid: totalCollected, months_count: countMonths, payment_mode: chosenMode,
-      payment_date: paymentDateUsed, paid_until_date: paidUntilStr,
-    }).select("id").single();
-    if (ledgerError || !ledgerRow) {
-      alert("Payment history save nahi hui: " + (ledgerError?.message || "Unknown error")); return;
-    }
-    const { error: studentError } = await supabase.from("students").update({
-      status: newBalanceDue > 0 ? "due" : "paid",
-      balance_due: newBalanceDue, last_paid_date: paidUntilStr,
-      last_payment_date: paymentDateUsed, due_date: dueDateText,
-      last_payment_mode: chosenMode, last_reminder_date: null, reminder_pause_until: null,
-    }).eq("id", targetStudent.id).eq("library_id", currentLib.id);
-    if (studentError) {
-      const { error: rollbackError } = await supabase.from("fee_payments").delete().eq("id", ledgerRow.id).eq("library_id", currentLib.id);
-      alert("Student payment update failed: " + studentError.message + (rollbackError ? ". Ledger rollback bhi fail hua; manual reconciliation zaroori hai." : ""));
-      return;
-    }
-
-    setStudents((prev) =>
-      prev.map((s) =>
-        s.id === targetStudent.id
-          ? {
-              ...s,
-              lastPaidDate: paidUntilStr,
-              lastPaymentDate: paymentDateUsed,
-              lastPaymentMode: chosenMode,
-              dueDate: dueDateText,
-              status: newBalanceDue > 0 ? ("Due Today" as Status) : status,
-              pendingMonths: newBalanceDue > 0 ? 1 : 0,
-              balanceDue: newBalanceDue,
-            }
-          : s
-      )
-    );
-
-    setCollectStudent(null);
-    showToast(`✓ Payment jama ho gayi! Receipt generate ho rahi hai...`);
-
-    setTimeout(async () => {
-      try {
-        const generatedPdfBase64 = downloadReceiptPDF(
-          currentLib?.name || "LIBRARY MANAGEMENT",
-          currentLib?.owner_name || "Manager",
-          currentLib?.phone || "9301530783",
-          targetStudent,
-          totalCollected,
-          durationLabel,
-          chosenMode,
-          paymentDateUsed,
-          paidUntilStr || undefined
-        );
-
-        const seatInfo =
-          targetStudent.shift === "Random" || targetStudent.seatNo === "FLOATING"
-            ? "Floating Slot"
-            : `Seat #${targetStudent.seatNo}`;
-
-        const receiptSlipCaption = `*🧾 लाइब्रेरी फीस भुगतान रसीद (Official Receipt)*
---------------------------------
-*लाइब्रेरी:* ${currentLib?.name || "Library Management"}
-*विद्यार्थी का नाम:* ${targetStudent.name}
-*सीट नंबर:* ${seatInfo}
-*जमा की गई राशि:* ${formatINR(totalCollected)}
-*भुगतान अवधि:* ${durationLabel}
-*भुगतान तिथि:* ${formatDate(paymentDateUsed)}
-${
-  newBalanceDue > 0
-    ? `*शेष बकाया राशि:* ${formatINR(newBalanceDue)}`
-    : `*वैधता (Valid Upto):* ${formatDate(paidUntilStr)}`
-}
-*स्थिति:* भुगतान प्राप्त हुआ ✅
-
-📄 आपकी ऑरिजिनल फीस रसीद (PDF) इस मैसेज के साथ संलग्न है।
-
-संपर्क: +91 ${currentLib?.phone || "9301530783"}`;
-
-        const pdfName = `${targetStudent.name.replace(/\s+/g, "_")}_Fee_Slip.pdf`;
-        const sent = await sendWhatsAppAlert(targetStudent.phone, receiptSlipCaption, generatedPdfBase64, "pdf", pdfName);
-        showToast(sent ? "PDF receipt submitted on WhatsApp." : "Payment saved, but WhatsApp receipt not confirmed. Check before retrying.");
-      } catch (pdfErr) {
-        console.error("PDF / WA dispatch error:", pdfErr);
-      }
-    }, 100);
+    e.preventDefault();if(!canCollect||!collectStudent||!currentLib||savingFee||!checkOnlineStatus())return;
+    const student=collectStudent;const lib=currentLib;const mode=paymentMode;const cash=mode==='Cash + Online'?Number(mixedCash):mode==='Cash'?Number(customAmount):0;const online=mode==='Cash + Online'?Number(mixedOnline):mode==='UPI/Online'?Number(customAmount):0;
+    if(!Number.isFinite(cash)||!Number.isFinite(online)||cash<0||online<0||cash+online<=0||(mode==='Cash + Online'&&(cash<=0||online<=0))){alert('Enter valid payment amounts');return;}
+    setSavingFee(true);try{const r=await fetch('/api/staff',{method:'POST',headers:{'Content-Type':'application/json','x-library-app':'1'},body:JSON.stringify({action:'payment',id:paymentRequestId.current||crypto.randomUUID(),student:student.id,cash,online,months:durationMode==='months'?collectMonths:1,days:durationMode==='days'?customDaysCount:0,date:collectCustomDate,discount:!isStaff&&isFullSettlement,discountAmount:Number(discountAmount||0),discountReason})});const data=await r.json();if(!r.ok)throw Error(data.error);const row=data.payment;setCollectStudent(null);await loadData();if(isStaff){showToast("Payment submitted for owner approval. No receipt issued yet.");return;}const paidUntil=Number(row.remaining_due)===0?row.target_date:student.lastPaidDate;downloadReceiptPDF(lib.name,lib.owner_name,lib.phone,student,cash+online,durationMode==='days'?`${customDaysCount} Days`:`${collectMonths} Month(s)`,mode,collectCustomDate,paidUntil||undefined,{cash,online,due:Number(row.remaining_due),discount:Number(row.discount_amount||0),receiptNo:'LIB-'+row.id.slice(0,8),collectedBy:row.staff_name});showToast('Payment saved. WhatsApp: '+row.receipt_status);}catch(err){alert((err instanceof Error?err.message:'Payment failed')+'. Check history before retrying.');}finally{setSavingFee(false);}
   }
 
   async function handleSaveSeatConfiguration() {
+    if(isStaff)return;
     if (!checkOnlineStatus()) return;
     const parsed = parseCustomSeats(seatConfigInput);
     if (parsed.length === 0) {
@@ -2374,6 +2104,7 @@ ${
       const cleanPhone = form.phone.replace(/\D/g, "").slice(-10);
 
       if (!isRandom && seatNo !== "FLOATING" && seatNo !== "WAITING" && seatNo !== "HOLD") {
+        if(!editingId&&reservedAdmissions.some(a=>a.seat_no===seatNo&&(a.shift===form.shift||a.shift==="Full Day"||form.shift==="Full Day")))throw Error("Seat reserved for pending admission");
         const targetId = editingId || rejoiningStudent?.id;
         const isBooked = activeStudents.some(
           (s) =>
@@ -2391,12 +2122,23 @@ ${
         }
       }
 
+      if(isStaff){
+        if(!canAdmit||editingId||rejoiningStudent)throw Error("Only new admission requests are available for staff");
+        const cash=Number(admissionCash||0),online=Number(admissionOnline||0),discount=Number(admissionDiscount||0),monthly=Number(form.monthlyFee);
+        if(![cash,online,discount,monthly].every(Number.isFinite)||cash<0||online<0||discount<0||monthly<=0||cash+online+discount>monthly+0.000001)throw Error("Payment plus discount cannot exceed monthly fee");
+        if(discount>=monthly)throw Error("Full fee waiver requires separate owner handling");
+        if(cash+online>0&&!canCollect)throw Error("Collection permission required");
+        if(discount>0&&(!staffPermissions.discount||!admissionDiscountReason.trim()))throw Error("Discount permission and reason required");
+        let photo:string|null=null; if(studentPhotoFile){if(!staffPermissions.photo)throw Error("Photo permission required");const file=await compressStudentPhoto(studentPhotoFile);const bytes=new Uint8Array(await file.arrayBuffer());let binary="";for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));photo=btoa(binary);}
+        const r=await fetch("/api/admissions",{method:"POST",headers:{"Content-Type":"application/json","x-library-app":"1"},body:JSON.stringify({action:"submit",name:form.name.trim(),phone:cleanPhone,gender:form.gender,seat:seatNo,shift:form.shift,fee:Number(form.monthlyFee),joining:form.joiningDate,photo,cash,online,discount,discountReason:admissionDiscountReason})});const v=await r.json();if(!r.ok)throw Error(v.error);setShowModal(false);showToast("Admission and initial payment submitted for one owner approval. No receipt until approved.");setReservedAdmissions(prev=>seatNo!=="FLOATING"&&seatNo!=="WAITING"&&seatNo!=="HOLD"&&form.shift!=="Random"?[...prev,{seat_no:seatNo,shift:form.shift}]:prev);return;
+      }
       const compressedPhoto = studentPhotoFile ? await compressStudentPhoto(studentPhotoFile) : null;
 
       if (rejoiningStudent) {
         const { dueDateText, status, pendingMonths } = calculateMonthlyDue(form.joiningDate, null);
         const rePayload: any = {
           name: form.name.trim(),
+          gender: form.gender || null,
           phone: cleanPhone,
           seat_no: seatNo,
           shift: form.shift,
@@ -2471,6 +2213,7 @@ ${
 
         const editPayload: any = {
           name: form.name.trim(),
+          gender: form.gender || null,
           phone: cleanPhone,
           seat_no: seatNo,
           shift: form.shift,
@@ -2505,6 +2248,7 @@ ${
                   ...photoResult,
                   seatNo,
                   name: editPayload.name,
+                  gender: form.gender || null,
                   phone: editPayload.phone,
                   shift: form.shift,
                   monthlyFee: fee,
@@ -2544,6 +2288,7 @@ ${
       const { dueDateText, status, pendingMonths } = calculateMonthlyDue(form.joiningDate, null);
       const newPayload: any = {
         name: form.name.trim(),
+          gender: form.gender || null,
         phone: cleanPhone,
         seat_no: seatNo,
         shift: form.shift,
@@ -2575,6 +2320,7 @@ ${
             ...photoResult,
             seatNo: added.seat_no,
             name: added.name,
+            gender: added.gender || null,
             phone: added.phone,
             shift: added.shift as Shift,
             monthlyFee: Number(added.monthly_fee),
@@ -2681,7 +2427,7 @@ ${
                 ref={fileInputRef}
                 accept="image/*"
                 onChange={handleLogoUpload}
-                disabled={uploadingLogo}
+                disabled={uploadingLogo||isStaff}
                 className="hidden"
               />
             </label>
@@ -2696,7 +2442,7 @@ ${
                 </span>
               </div>
               <p className="text-[11px] text-slate-500 font-medium">
-                Head: {currentLib?.owner_name || "Manager"}
+                {isStaff?"Receptionist":"Head: "+(currentLib?.owner_name || "Manager")}
                 {uploadingLogo && <span className="ml-2 text-indigo-600 font-bold animate-pulse">(Updating Logo...)</span>}
               </p>
             </div>
@@ -2729,7 +2475,7 @@ ${
             >
               <span>🪑 Seat Grid Map</span>
             </button>
-            <button
+            {!isStaff&&(<button
               type="button"
               onClick={() => setActiveTab("inquiries")}
               className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
@@ -2742,10 +2488,10 @@ ${
               <span className="text-[11px] bg-purple-50 text-purple-700 px-2 py-0.5 rounded-full font-extrabold">
                 {inquiries.length}
               </span>
-            </button>
+            </button>)}
             <button
               type="button"
-              onClick={() => setActiveTab("payments")}
+              onClick={() => isStaff?router.push("/staff"):setActiveTab("payments")}
               className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
                 activeTab === "payments"
                   ? "bg-white text-emerald-600 shadow-sm"
@@ -2754,7 +2500,7 @@ ${
             >
               <span>💳 Payment History</span>
             </button>
-            <button
+            {!isStaff&&(<button
               type="button"
               onClick={() => setActiveTab("feedbacks")}
               className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
@@ -2769,12 +2515,12 @@ ${
                   {feedbacks.length}
                 </span>
               )}
-            </button>
+            </button>)}
           </div>
 
           {/* Header Action Buttons & Three-Dot Menu */}
           <div className="flex items-center gap-2">
-            <button
+            {canAdmit&&(<button
               type="button"
               onClick={() => handleOpenAdd("")}
               className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 px-3.5 py-2 text-xs font-bold text-white shadow-sm shadow-indigo-500/25 transition hover:from-indigo-700 hover:to-violet-700 active:scale-95"
@@ -2782,7 +2528,7 @@ ${
               <span className="text-base leading-none">+</span>
               <span className="hidden sm:inline">Add Student</span>
               <span className="sm:hidden">Add</span>
-            </button>
+            </button>)}
 
             {/* THREE-DOT MENU */}
             <div className="relative" ref={menuRef}>
@@ -2797,6 +2543,8 @@ ${
 
               {showTopMenu && (
                 <div className="absolute right-0 mt-2 w-64 rounded-2xl bg-white p-2 shadow-2xl border border-slate-100 text-xs font-medium space-y-1 z-50 animate-in fade-in zoom-in-95">
+                  <button type="button" onClick={()=>router.push("/staff")} className="w-full text-left font-bold px-3 py-2 rounded-xl bg-indigo-50 text-indigo-700">{isStaff?"My Payments & Requests":"Manage Staff & Approvals"} {!isStaff&&pendingApprovals>0?`(${pendingApprovals})`:""}</button>
+                  {!isStaff&&<>
                   {/* Financial Stats in Menu */}
                   <div className="p-2.5 rounded-xl bg-gradient-to-r from-purple-50 to-indigo-50 border border-purple-100 text-slate-800 space-y-1">
                     <div className="flex justify-between items-center">
@@ -2883,6 +2631,7 @@ ${
                     <span>Configure Fixed Seats</span>
                   </button>
 
+                  </>}
                   <div className="border-t border-slate-100 my-1"></div>
 
                   <button
@@ -2905,6 +2654,9 @@ ${
 
       <main className="mx-auto max-w-7xl px-4 py-5 sm:px-6 lg:px-8">
         
+        {reservedAdmissions.length>0&&<div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"><strong>Pending admission seats (reserved):</strong> {reservedAdmissions.map(x=>`${x.seat_no} (${x.shift})`).join(', ')}. These seats cannot be allocated until the request is reviewed.</div>}
+        {isStaff&&<div className="mb-4 rounded-xl border border-indigo-100 bg-indigo-50 p-3 flex items-center justify-between gap-2 text-xs text-indigo-800"><span>{staffPermissions.students||staffPermissions.collect||staffPermissions.admission?"Admissions and fee collection require Owner Approval.":"Your student access is not enabled. Ask the owner to update permissions."} {staffPending.length>0?`${staffPending.length} payment(s) awaiting approval.`:""}</span><button type="button" onClick={()=>loadData()} className="rounded-lg bg-white border px-3 py-2 font-bold">Refresh</button></div>}
+        {isStaff&&<StaffCollectionCard openRequests={()=>router.push("/staff")}/>}
         {/* TOP 3 SUMMARY CARDS ONLY (Gross and Net moved to menu) */}
         <section className="grid gap-3 sm:gap-4 grid-cols-1 sm:grid-cols-3 mb-6">
           <article className="rounded-2xl border border-indigo-100 bg-gradient-to-br from-indigo-50/70 via-white to-white p-4 shadow-[0_2px_12px_-4px_rgba(79,70,229,0.08)]">
@@ -2995,6 +2747,7 @@ ${
                 <span className="w-3.5 h-3.5 rounded bg-amber-500 shadow-sm"></span>
                 <span>Fee Due / Overdue</span>
               </div>
+              <div className="flex items-center gap-1.5"><span className="w-3.5 h-3.5 rounded bg-violet-400"></span><span>Reserved</span></div>
             </div>
 
             <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10 gap-2.5 max-h-[600px] overflow-y-auto p-1">
@@ -3032,16 +2785,19 @@ ${
                   );
                 }
 
+                const reserved=reservedAdmissions.some(a=>a.seat_no.trim().toUpperCase()===seatNum.trim().toUpperCase()&&(seatShiftView==="All"||a.shift===seatShiftView||a.shift==="Full Day"||seatShiftView==="Full Day"));
+                if(reserved)return <div key={seatNum} className="rounded-2xl border border-violet-300 bg-violet-50 text-violet-900 p-2.5 text-center"><span className="text-[10px] block font-mono font-black">#{seatNum}</span><span className="text-[11px] font-bold">Reserved</span></div>;
                 return (
-                  <button
+                  (<button
+                    disabled={!canAdmit}
                     key={seatNum}
                     type="button"
                     onClick={() => handleOpenAdd(seatNum)}
                     className="p-2.5 rounded-2xl border-2 border-emerald-300/80 bg-emerald-50/60 hover:bg-emerald-500 hover:text-white hover:border-emerald-500 text-emerald-800 text-center transition-all duration-200 hover:-translate-y-0.5 hover:shadow-sm active:scale-95 group"
                   >
                     <span className="text-[10px] block font-mono font-black text-emerald-600 group-hover:text-white">#{seatNum}</span>
-                    <span className="text-[11px] font-bold block mt-0.5 uppercase">+ Free</span>
-                  </button>
+                    <span className="text-[11px] font-bold block mt-0.5 uppercase">{canAdmit?"+ Free":"Free"}</span>
+                  </button>)
                 );
               })}
             </div>
@@ -3195,7 +2951,7 @@ ${
                                 isCashPayment(payment.payment_mode)
                                   ? "bg-amber-50 border-amber-200 text-amber-800"
                                   : "bg-sky-50 border-sky-200 text-sky-800"
-                              }`}>{payment.payment_mode || "Unknown"}</span>
+                              }`}>{paymentLabel(payment) || "Unknown"}</span>
                             </td>
                             <td className="px-4 py-3 text-center font-semibold text-slate-600">{payment.months_count ?? "—"}</td>
                             <td className="px-4 py-3 whitespace-nowrap text-slate-600">{formatDate(payment.paid_until_date)}</td>
@@ -3258,7 +3014,7 @@ ${
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder="Search name, seat, or phone..."
                   className="w-full sm:max-w-xs rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs outline-none focus:bg-white focus:ring-2 focus:ring-indigo-500/20"
-                />
+                /><select aria-label="Gender filter" value={genderFilter} onChange={e=>setGenderFilter(e.target.value)} className="rounded-xl border border-slate-200 bg-white px-2 py-2 text-xs"><option value="all">All genders</option><option value="male">Male</option><option value="female">Female</option><option value="other">Other</option><option value="">Not specified</option></select>
               </div>
 
               {showCustomFilter && (
@@ -3338,12 +3094,12 @@ ${
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                          <input
+                          {!isStaff&&(<input
                             type="checkbox"
                             checked={isSelected}
                             onChange={() => toggleSelectStudent(student.id)}
                             className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-                          />
+                          />)}
                           <button
                             type="button"
                             onClick={() => setViewStudent(student)}
@@ -3365,6 +3121,7 @@ ${
                               {student.name}
                             </span>
                           </button>
+                          {isStaff&&staffPending.includes(student.id)&&<span className="block text-[10px] font-bold text-amber-800">My payment pending approval</span>}
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
@@ -3418,65 +3175,65 @@ ${
                       <div className="mt-3 pt-2 border-t border-slate-100 flex items-center justify-between gap-1.5 flex-wrap">
                         {student.status !== "Left" && (
                           <>
-                            <button
+                            {canCollect&&(<button
                               type="button"
                               onClick={() => handleOpenCollect(student)}
                               className="flex-1 bg-indigo-600 text-white font-bold py-1.5 px-2 rounded-xl text-xs shadow-xs hover:bg-indigo-700 active:scale-95 text-center min-w-[90px]"
                             >
                               Collect Fee ₹
-                            </button>
-                            <button
+                            </button>)}
+                            {!isStaff&&(<button
                               type="button"
                               onClick={() => handleOpenExtend(student)}
                               className="bg-purple-50 text-purple-700 border border-purple-200 font-bold py-1.5 px-2 rounded-xl text-xs hover:bg-purple-100 active:scale-95"
                             >
                               ⏳ Extend
-                            </button>
-                            <button
+                            </button>)}
+                            {!isStaff&&(<button
                               type="button"
                               onClick={() => openWhatsApp(student)}
                               className="bg-emerald-500 text-white font-bold py-1.5 px-2.5 rounded-xl text-xs shadow-xs hover:bg-emerald-600 active:scale-95"
                             >
                               💬 WA
-                            </button>
+                            </button>)}
                             {student.reminderPauseUntil && student.reminderPauseUntil >= todayStr && (
-                              <button type="button" onClick={() => handleResumeStudentReminder(student)}
+                              (!isStaff?(<button type="button" onClick={() => handleResumeStudentReminder(student)}
                                 className="bg-amber-50 text-amber-800 border border-amber-200 font-bold py-1.5 px-2 rounded-xl text-[10px]">
                                 ⏸ {formatDate(student.reminderPauseUntil)} · Resume
-                              </button>
+                              </button>):null)
                             )}
                           </>
                         )}
-                        <button
+                        {!isStaff&&(<button
                           type="button"
                           onClick={() => handleOpenHistory(student)}
                           className="bg-slate-100 text-slate-700 border border-slate-200 font-bold py-1.5 px-2.5 rounded-xl text-xs hover:bg-slate-200 active:scale-95"
                         >
                           📜
-                        </button>
-                        <button
+                        </button>)}
+                        {!isStaff&&(<button
                           type="button"
                           onClick={() => handleOpenEdit(student)}
                           className="bg-indigo-50 text-indigo-700 border border-indigo-200 font-bold py-1.5 px-2.5 rounded-xl text-xs hover:bg-indigo-100 active:scale-95"
                         >
                           ✏️
-                        </button>
+                        </button>)}
                         {student.status !== "Left" ? (
-                          <button
+                          (!isStaff?(<button
                             type="button"
                             onClick={() => handleMarkLeft(student)}
                             className="bg-amber-50 text-amber-800 border border-amber-200 font-bold py-1.5 px-2 rounded-xl text-xs hover:bg-amber-100 active:scale-95"
                           >
                             Vacate
-                          </button>
+                          </button>):null)
                         ) : (
-                          <button
+                          (!isStaff?(<button
                             type="button"
                             onClick={() => handleDelete(student.id, student.name)}
                             className="bg-red-50 text-red-600 border border-red-200 font-bold py-1.5 px-2 rounded-xl text-xs hover:bg-red-100"
                           >
                             ✕
-                          </button>
+                          </button>):null)
                         )}
                       </div>
                     </div>
@@ -3491,13 +3248,13 @@ ${
                 <thead className="bg-slate-50/80 text-[11px] uppercase tracking-wide text-slate-500 border-b border-slate-200/70">
                   <tr>
                     <th className="px-3 py-3.5 w-10 text-center">
-                      <input
+                      {!isStaff&&(<input
                         type="checkbox"
                         checked={filtered.length > 0 && selectedStudentIds.length === filtered.length}
                         onChange={toggleSelectAll}
                         className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer"
                         title="Select All Students"
-                      />
+                      />)}
                     </th>
                     <th className="px-4 py-3.5 font-bold">Seat No</th>
                     <th className="px-5 py-3.5 font-bold">Student Name</th>
@@ -3532,12 +3289,12 @@ ${
                           }`}
                         >
                           <td className="px-3 py-3.5 text-center">
-                            <input
+                            {!isStaff&&(<input
                               type="checkbox"
                               checked={isSelected}
                               onChange={() => toggleSelectStudent(student.id)}
                               className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-                            />
+                            />)}
                           </td>
                           <td className="px-4 py-3.5">
                             <button
@@ -3562,6 +3319,7 @@ ${
                             >
                               {student.name}
                             </button>
+                            {isStaff&&staffPending.includes(student.id)&&<span className="block text-[10px] font-bold text-amber-800">My payment pending approval</span>}
                           </td>
                           <td className="px-5 py-3.5 tabular-nums text-slate-600">
                             <div className="flex items-center gap-2">
@@ -3637,71 +3395,71 @@ ${
                             <div className="flex items-center justify-center gap-1.5 flex-wrap">
                               {student.status !== "Left" && (
                                 <>
-                                  <button
+                                  {!isStaff&&(<button
                                     type="button"
                                     title="Send WhatsApp Reminder"
                                     onClick={() => openWhatsApp(student)}
                                     className="rounded-lg bg-emerald-500 px-2.5 py-1 text-xs font-bold text-white hover:bg-emerald-600 transition shadow-xs"
                                   >
                                     💬 WA
-                                  </button>
+                                  </button>)}
                                   {student.reminderPauseUntil && student.reminderPauseUntil >= todayStr && (
-                                    <button type="button" title={`Auto reminders paused until ${student.reminderPauseUntil}`}
+                                    (!isStaff?(<button type="button" title={`Auto reminders paused until ${student.reminderPauseUntil}`}
                                       onClick={() => handleResumeStudentReminder(student)}
                                       className="rounded-lg border border-amber-200 bg-amber-50 px-2 py-1 text-[10px] font-bold text-amber-800">
                                       ⏸ Resume ({formatDate(student.reminderPauseUntil)})
-                                    </button>
+                                    </button>):null)
                                   )}
-                                  <button
+                                  {canCollect&&(<button
                                     type="button"
                                     onClick={() => handleOpenCollect(student)}
                                     className="rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-bold text-white hover:bg-indigo-700 transition shadow-xs"
                                   >
                                     Collect Fee ₹
-                                  </button>
-                                  <button
+                                  </button>)}
+                                  {!isStaff&&(<button
                                     type="button"
                                     onClick={() => handleOpenExtend(student)}
                                     title="Extend Expiry Date directly"
                                     className="rounded-lg border border-purple-200 bg-purple-50 px-2 py-1 text-xs font-bold text-purple-700 hover:bg-purple-100 transition"
                                   >
                                     ⏳ Extend
-                                  </button>
+                                  </button>)}
                                 </>
                               )}
-                              <button
+                              {!isStaff&&(<button
                                 type="button"
                                 title="View Payment History & Receipts"
                                 onClick={() => handleOpenHistory(student)}
                                 className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100 transition"
                               >
                                 📜 History
-                              </button>
-                              <button
+                              </button>)}
+                              {!isStaff&&(<button
                                 type="button"
                                 onClick={() => handleOpenEdit(student)}
                                 className="rounded-lg border border-indigo-200 bg-indigo-50 px-2 py-1 text-xs font-bold text-indigo-700 hover:bg-indigo-100 transition"
                               >
                                 Edit
-                              </button>
+                              </button>)}
                               {student.status !== "Left" ? (
-                                <button
+                                (!isStaff?(<button
                                   type="button"
                                   title="Mark Left / Vacate Seat"
                                   onClick={() => handleMarkLeft(student)}
                                   className="rounded-lg border border-amber-300 bg-amber-50 px-2 py-1 text-xs font-bold text-amber-800 hover:bg-amber-100 transition"
                                 >
                                   Vacate
-                                </button>
+                                </button>):null)
                               ) : (
-                                <button
+                                (!isStaff?(<button
                                   type="button"
                                   title="Delete Permanently"
                                   onClick={() => handleDelete(student.id, student.name)}
                                   className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-bold text-red-600 hover:bg-red-100 transition"
                                 >
                                   ✕
-                                </button>
+                                </button>):null)
                               )}
                             </div>
                           </td>
@@ -3743,13 +3501,13 @@ ${
                 <thead className="bg-slate-50 text-[11px] uppercase tracking-wide text-slate-500 border-b border-slate-100">
                   <tr>
                     <th className="px-3 py-3 w-10 text-center">
-                      <input
+                      {!isStaff&&(<input
                         type="checkbox"
                         checked={inquiries.length > 0 && selectedInquiryIds.length === inquiries.length}
                         onChange={toggleSelectAllInquiries}
                         className="w-4 h-4 rounded text-purple-600 focus:ring-purple-500 cursor-pointer"
                         title="Select All Inquiries"
-                      />
+                      />)}
                     </th>
                     <th className="px-5 py-3 font-bold">Candidate Name</th>
                     <th className="px-5 py-3 font-bold">Phone & Contact</th>
@@ -3773,12 +3531,12 @@ ${
                       return (
                         <tr key={inq.id} className={`hover:bg-slate-50/70 transition ${isSelected ? "bg-purple-50/40" : ""}`}>
                           <td className="px-3 py-3.5 text-center">
-                            <input
+                            {!isStaff&&(<input
                               type="checkbox"
                               checked={isSelected}
                               onChange={() => toggleSelectInquiry(inq.id)}
                               className="w-4 h-4 rounded text-purple-600 focus:ring-purple-500 cursor-pointer"
-                            />
+                            />)}
                           </td>
                           <td className="px-5 py-3.5 font-bold text-slate-900">{inq.name}</td>
                           <td className="px-5 py-3.5">
@@ -3933,7 +3691,7 @@ ${
       </main>
 
       {/* FLOATING BULK TOOLBAR: STUDENTS */}
-      {selectedStudentIds.length > 0 && (
+      {!isStaff&&selectedStudentIds.length > 0 && (
         <aside aria-label="Bulk actions toolbar" className="fixed bottom-16 md:bottom-6 left-1/2 -translate-x-1/2 z-50 bg-slate-900 text-white px-5 py-3 rounded-2xl shadow-2xl flex flex-wrap items-center gap-2.5 border border-slate-700 backdrop-blur-md animate-in fade-in slide-in-from-bottom-3 max-w-[95vw]">
           <div className="flex items-center gap-2">
             <span className="flex h-6 w-6 items-center justify-center rounded-full bg-indigo-600 text-[11px] font-black">
@@ -4050,7 +3808,7 @@ ${
           <span className="text-[10px] mt-1">Seats</span>
         </button>
 
-        <button
+        {!isStaff&&(<button
           type="button"
           onClick={() => setActiveTab("inquiries")}
           className={`flex-1 flex flex-col items-center py-1 rounded-xl transition ${
@@ -4059,11 +3817,11 @@ ${
         >
           <span className="text-lg leading-none">📋</span>
           <span className="text-[10px] mt-1">Leads</span>
-        </button>
+        </button>)}
 
         <button
           type="button"
-          onClick={() => setActiveTab("payments")}
+          onClick={() => isStaff?router.push("/staff"):setActiveTab("payments")}
           className={`flex-1 flex flex-col items-center py-1 rounded-xl transition ${
             activeTab === "payments" ? "text-emerald-600 bg-emerald-50/60 font-bold" : "text-slate-500"
           }`}
@@ -4072,7 +3830,7 @@ ${
           <span className="text-[10px] mt-1">Payments</span>
         </button>
 
-        <button
+        {!isStaff&&(<button
           type="button"
           onClick={() => setActiveTab("feedbacks")}
           className={`flex-1 flex flex-col items-center py-1 rounded-xl transition ${
@@ -4081,7 +3839,7 @@ ${
         >
           <span className="text-lg leading-none">💬</span>
           <span className="text-[10px] mt-1">Feedbacks</span>
-        </button>
+        </button>)}
       </nav>
 
       {/* Modal: Student Auto API Broadcast */}
@@ -4235,10 +3993,10 @@ ${
                 {savingReminderPause ? "Saving..." : "⏸ Save & Pause Auto Reminder"}
               </button>
               {whatsAppStudent.reminderPauseUntil && (
-                <button type="button" onClick={() => handleResumeStudentReminder(whatsAppStudent)}
+                (!isStaff?(<button type="button" onClick={() => handleResumeStudentReminder(whatsAppStudent)}
                   className="w-full rounded-xl border border-amber-300 bg-white px-4 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100">
                   ▶ Resume Reminder Now
-                </button>
+                </button>):null)
               )}
             </div>
           </div>
@@ -4440,7 +4198,7 @@ ${
                 </span>
                 <div className="flex items-center gap-3 mt-2">
                   {viewStudent.photoUrl ? <img src={viewStudent.photoUrl} alt="Student" className="h-14 w-14 rounded-2xl object-cover border border-slate-200" /> : <div className="h-14 w-14 rounded-2xl bg-indigo-100 text-indigo-700 flex items-center justify-center font-black text-xl">{viewStudent.name.charAt(0)}</div>}
-                  <h3 className="text-lg font-black text-slate-950">{viewStudent.name}</h3>
+                  <h3 className="text-lg font-black text-slate-950">{viewStudent.name}</h3><span className="text-xs capitalize">{viewStudent.gender||"Gender not specified"}</span>
                 </div>
                 <p className="text-xs text-slate-500 font-mono">Phone: {viewStudent.phone}</p>
               </div>
@@ -4515,7 +4273,7 @@ ${
             </div>
 
             <div className="grid grid-cols-2 gap-2 pt-1">
-              <button
+              {canCollect&&(<button
                 type="button"
                 onClick={() => {
                   const s = viewStudent;
@@ -4525,8 +4283,8 @@ ${
                 className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2.5 px-3 rounded-xl text-xs shadow-sm transition active:scale-95"
               >
                 Collect Fee ₹
-              </button>
-              <button
+              </button>)}
+              {!isStaff&&(<button
                 type="button"
                 onClick={() => {
                   const s = viewStudent;
@@ -4536,7 +4294,7 @@ ${
                 className="w-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-2.5 px-3 rounded-xl text-xs transition active:scale-95"
               >
                 📜 Full History
-              </button>
+              </button>)}
             </div>
           </div>
         </div>
@@ -4705,7 +4463,7 @@ ${
       {/* Modal: Add/Edit Student */}
       {showModal && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/40 p-4 sm:items-center backdrop-blur-xs">
-          <form onSubmit={handleSaveStudent} className="w-full max-w-md rounded-2xl bg-white p-5 shadow-xl space-y-3">
+          <form onSubmit={handleSaveStudent} className="w-full max-w-md max-h-[85vh] overflow-y-auto rounded-2xl bg-white p-5 shadow-xl space-y-3">
             <div className="flex justify-between items-center">
               <h2 className="text-base font-bold text-slate-900">
                 {editingId ? "Edit Student Details" : rejoiningStudent ? "Re-Admit Old Student 🔄" : "Add New Student"}
@@ -4733,8 +4491,8 @@ ${
             )}
 
             <div className="rounded-xl border border-slate-200 p-3 bg-slate-50">
-              <label className="text-xs font-bold text-slate-700 block mb-2">Student Photo (Optional, JPG/PNG/WEBP, auto-compress to WebP 800px; original max 20 MB)</label>
-              <input type="file" accept="image/jpeg,image/png,image/webp" onChange={(e) => { setStudentPhotoFile(e.target.files?.[0] || null); setRemoveStudentPhoto(false); }} className="block w-full text-xs" />
+              <label className="text-xs font-bold text-slate-700 block mb-2">{isStaff&&!staffPermissions.photo?"Student photo: permission required":"Student Photo (Optional, auto-compress to WebP 800px; original max 20 MB)"}</label>
+              <input type="file" accept="image/jpeg,image/png,image/webp" disabled={isStaff&&!staffPermissions.photo} onChange={(e) => { setStudentPhotoFile(e.target.files?.[0] || null); setRemoveStudentPhoto(false); }} className="block w-full text-xs" />
               {(editingId || rejoiningStudent) && <label className="flex gap-2 items-center mt-2 text-xs text-slate-600"><input type="checkbox" checked={removeStudentPhoto} onChange={(e) => { setRemoveStudentPhoto(e.target.checked); if(e.target.checked) setStudentPhotoFile(null); }} /> Remove existing photo</label>}
             </div>
             {formError && <div className="text-xs text-red-600 font-bold bg-red-50 p-2 rounded-lg border border-red-200">⚠️ {formError}</div>}
@@ -4784,6 +4542,7 @@ ${
                 />
               </div>
 
+              <div><label className="text-xs font-semibold text-slate-500 mb-1 block">Gender</label><select value={form.gender} onChange={e=>setForm({...form,gender:e.target.value})} className="w-full rounded-xl border border-slate-200 p-2 text-xs"><option value="">Not specified</option><option value="male">Male</option><option value="female">Female</option><option value="other">Other</option></select></div>
               <div>
                 <label className="text-xs font-semibold text-slate-500 mb-1 block">Phone / WhatsApp Number:</label>
                 <input
@@ -4820,6 +4579,15 @@ ${
               </div>
             </div>
 
+            {isStaff&&!editingId&&!rejoiningStudent&&<section className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-3 space-y-2">
+              <h3 className="text-sm font-bold text-indigo-900">Admission + first month fee</h3>
+              <p className="text-xs text-slate-600">One approval for admission, photo and initial payment. Leave both amounts at zero for unpaid admission.</p>
+              {canCollect&&<div className="grid grid-cols-2 gap-2"><label className="text-xs font-semibold">Cash (₹)<input type="number" min="0" step="0.01" className="w-full rounded-lg border bg-white p-2" value={admissionCash} onChange={e=>setAdmissionCash(e.target.value)}/></label><label className="text-xs font-semibold">Online (₹)<input type="number" min="0" step="0.01" className="w-full rounded-lg border bg-white p-2" value={admissionOnline} onChange={e=>setAdmissionOnline(e.target.value)}/></label></div>}
+              {!canCollect&&<p className="text-xs">Fee collection permission is disabled. Unpaid admission only.</p>}
+              {staffPermissions.discount&&<><label className="block text-xs font-semibold">One-time discount (₹)<input type="number" min="0" step="0.01" className="w-full rounded-lg border bg-white p-2" value={admissionDiscount} onChange={e=>setAdmissionDiscount(e.target.value)}/></label>{Number(admissionDiscount)>0&&<input className="w-full rounded-lg border bg-white p-2 text-xs" required maxLength={300} placeholder="Discount reason" value={admissionDiscountReason} onChange={e=>setAdmissionDiscountReason(e.target.value)}/>}</>}
+              <div className="text-xs space-y-1 border-t pt-2"><div>Payable after discount: <strong>{formatINR(Math.max(0,Number(form.monthlyFee||0)-Number(admissionDiscount||0)))}</strong></div><div>Received: <strong>{formatINR(Number(admissionCash||0)+Number(admissionOnline||0))}</strong></div><div>Remaining due: <strong>{formatINR(Math.max(0,Number(form.monthlyFee||0)-Number(admissionDiscount||0)-Number(admissionCash||0)-Number(admissionOnline||0)))}</strong></div></div>
+            </section>}
+
             <div className="mt-4 flex justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -4837,7 +4605,7 @@ ${
                     : "bg-indigo-600 hover:bg-indigo-700 active:scale-95"
                 }`}
               >
-                {savingStudent ? "Saving Student..." : rejoiningStudent ? "Re-Admit Student 🔄" : "Save Student"}
+                {savingStudent ? "Saving Student..." : isStaff ? "Submit Admission + Payment for Approval" : rejoiningStudent ? "Re-Admit Student 🔄" : "Save Student"}
               </button>
             </div>
           </form>
@@ -4864,7 +4632,7 @@ ${
                 <input
                   type="date"
                   value={collectCustomDate}
-                  onChange={(e) => setCollectCustomDate(e.target.value)}
+                  disabled={isStaff} onChange={(e) => setCollectCustomDate(e.target.value)}
                   className="w-full rounded-xl border border-slate-200 p-2 text-xs font-bold bg-slate-50 text-slate-900 outline-none focus:ring-2 focus:ring-indigo-500/20"
                 />
               </div>
@@ -4957,7 +4725,8 @@ ${
                 <input
                   type="number"
                   required
-                  value={customAmount}
+                  value={paymentMode==="Cash + Online"?String(Number(mixedCash||0)+Number(mixedOnline||0)):customAmount}
+                  readOnly={paymentMode==="Cash + Online"}
                   onChange={(e) => setCustomAmount(e.target.value)}
                   className="w-full rounded-xl border border-slate-200 p-2 text-sm font-black text-emerald-700 bg-slate-50 outline-none focus:ring-2 focus:ring-indigo-500/20"
                 />
@@ -4974,8 +4743,8 @@ ${
                 <input
                   type="checkbox"
                   id="fullSettlementToggle"
-                  checked={isFullSettlement}
-                  onChange={(e) => setIsFullSettlement(e.target.checked)}
+                  disabled={isStaff} checked={isFullSettlement}
+                  onChange={(e) => {setIsFullSettlement(e.target.checked);if(e.target.checked){setDiscountAmount("");setDiscountReason("");}}}
                   className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer"
                 />
                 <label htmlFor="fullSettlementToggle" className="text-[11px] text-slate-700 font-semibold cursor-pointer select-none">
@@ -4983,6 +4752,7 @@ ${
                 </label>
               </div>
 
+              {(!isStaff||staffPermissions.discount)&&!isFullSettlement&&<div className="rounded-xl border p-3 space-y-2"><label className="block text-xs font-bold">One-time discount (INR){isStaff?" — owner approval required":""}</label><input type="number" min="0" step="0.01" className="w-full border rounded-lg p-2" value={discountAmount} onChange={e=>setDiscountAmount(e.target.value)}/>{Number(discountAmount)>0&&<input required maxLength={300} placeholder="Discount reason" className="w-full border rounded-lg p-2" value={discountReason} onChange={e=>setDiscountReason(e.target.value)}/>}<p className="text-xs text-slate-600">Estimated remaining due: {formatINR(Math.max(0,((collectStudent.balanceDue||0)>0?collectStudent.balanceDue!:durationMode==="months"?collectStudent.monthlyFee*collectMonths:Math.round(collectStudent.monthlyFee*customDaysCount/30))-(paymentMode==="Cash + Online"?Number(mixedCash||0)+Number(mixedOnline||0):Number(customAmount||0))-Number(discountAmount||0)))} · Final amount verified by server.</p></div>}
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1.5">Payment Mode:</label>
                 <div className="grid grid-cols-2 gap-2">
@@ -5008,7 +4778,9 @@ ${
                   >
                     📱 UPI / Online
                   </button>
+                  <button type="button" onClick={()=>setPaymentMode("Cash + Online")} className={`col-span-2 rounded-xl border py-2 text-xs font-bold ${paymentMode==="Cash + Online"?"bg-indigo-600 text-white":"bg-white text-slate-700"}`}>Cash + Online</button>
                 </div>
+                {paymentMode==="Cash + Online"&&<div className="grid grid-cols-2 gap-2 mt-2"><label className="text-xs">Cash (₹)<input type="number" min="0.01" step="0.01" required value={mixedCash} onChange={e=>setMixedCash(e.target.value)} className="w-full border rounded-xl p-2"/></label><label className="text-xs">Online (₹)<input type="number" min="0.01" step="0.01" required value={mixedOnline} onChange={e=>setMixedOnline(e.target.value)} className="w-full border rounded-xl p-2"/></label></div>}
               </div>
             </div>
 
@@ -5022,9 +4794,10 @@ ${
               </button>
               <button
                 type="submit"
+                disabled={savingFee}
                 className="rounded-xl bg-emerald-600 px-5 py-2 text-xs font-bold text-white hover:bg-emerald-700 shadow-sm"
               >
-                Confirm & Mark Paid
+                {isStaff?"Submit for Owner Approval":"Confirm & Mark Paid"}
               </button>
             </div>
           </form>
@@ -5109,18 +4882,18 @@ ${
                 <div className="flex gap-2">
                   <input
                     type="text"
-                    value={seatConfigInput}
+                    disabled={isStaff} value={seatConfigInput}
                     onChange={(e) => setSeatConfigInput(e.target.value)}
                     placeholder="A1-A10, B1-B10"
                     className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs bg-white font-mono font-medium"
                   />
-                  <button
+                  {!isStaff&&(<button
                     type="button"
                     onClick={handleSaveSeatConfiguration}
                     className="bg-indigo-600 text-white px-3.5 py-1.5 rounded-lg text-xs font-bold hover:bg-indigo-700"
                   >
                     Save to DB
-                  </button>
+                  </button>)}
                 </div>
               </div>
 
@@ -5151,14 +4924,15 @@ ${
 
               <div>
                 <p className="text-[11px] text-slate-400 mb-1.5 font-medium">
-                  Click on any green seat to allocate student immediately:
+                  {isStaff?"Select a vacant seat to request admission (owner approval required).":"Click on any green seat to allocate student immediately:"}
                 </p>
                 <div className="flex flex-wrap gap-2 max-h-48 overflow-y-auto p-3 bg-emerald-50/40 rounded-xl border border-emerald-100">
                   {vacantSeatList.length === 0 ? (
                     <span className="text-xs text-slate-400">Is shift me saari seats booked hain!</span>
                   ) : (
                     vacantSeatList.map((seat) => (
-                      <button
+                      (<button
+                        disabled={!canAdmit}
                         key={seat}
                         type="button"
                         onClick={() => {
@@ -5167,8 +4941,8 @@ ${
                         }}
                         className="bg-emerald-100 hover:bg-emerald-200 border border-emerald-300 text-emerald-900 text-xs px-2.5 py-1 rounded-lg font-black transition shadow-xs"
                       >
-                        {seat} +
-                      </button>
+                        {seat} {canAdmit?"+":""}
+                      </button>)
                     ))
                   )}
                 </div>
@@ -5218,7 +4992,7 @@ ${
                         <div className="flex items-center gap-2">
                           <span className="text-sm font-black text-slate-900">{formatINR(item.amount_paid)}</span>
                           <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-white border border-slate-200 text-slate-700">
-                            {item.payment_mode}
+                            {paymentLabel(item)}
                           </span>
                         </div>
                         <p className="text-xs text-slate-500 mt-1 font-medium">
@@ -5244,9 +5018,9 @@ ${
                               historyStudent,
                               item.amount_paid,
                               `${item.months_count} Month(s)`,
-                              item.payment_mode,
+                              paymentLabel(item),
                               item.payment_date,
-                              item.paid_until_date || undefined
+                              item.paid_until_date || undefined,{cash:cashPart(item),online:onlinePart(item),due:item.remaining_due??undefined,receiptNo:item.staff_request_id?"LIB-"+item.staff_request_id.slice(0,8):undefined}
                             );
                           }}
                           className="rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-2.5 py-1.5 text-xs font-bold transition flex items-center gap-1 shadow-xs whitespace-nowrap active:scale-95"
@@ -5256,6 +5030,7 @@ ${
                         <button
                           type="button"
                           title="Delete this payment entry"
+                          disabled={!!item.staff_request_id}
                           onClick={() => handleDeletePaymentRecord(item.id)}
                           className="rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-600 px-2.5 py-1.5 text-xs font-bold transition active:scale-95"
                         >

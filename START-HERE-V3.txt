@@ -1,0 +1,40 @@
+SHREEJA LIBRARY — COMBINED V3 LOCAL TEST SOURCE
+=================================================
+This is the cumulative source snapshot of all previously supplied V3 patches through
+Collection Dashboard, with strict password hashing (not the temporary plaintext patch).
+It is NOT a production-ready build or an implementation of all proposed future features.
+
+EXISTING TEST PROJECT (recommended):
+1. Stop npm run dev. Confirm git branch --show-current says receptionist-v3.
+   Back up current worktree and any local modifications before replacing files.
+2. Extract this ZIP, then copy its CONTENTS into Desktop\library-live-update, replacing
+   matching source files. Do not delete the folder, .git, or .env.local.
+3. Keep .env.local pointed only at the synthetic test Supabase project.
+   Keep production CRM credentials out. Remove STAFF_V3_ALLOW_TEST_PLAINTEXT if present.
+4. Run CHECK-EXISTING-TEST.sql in the NEW test database. It is read-only. If all checks
+   pass, no SQL or password migration needs repeating. If anything is missing, stop and
+   identify the missing migration before running any write SQL. If only password hashes
+   are missing and security SQL is present, use the existing hash-test-passwords script
+   after safely retaining demo credentials.
+5. npm ci (only if dependencies are missing), npx tsc --noEmit, npm run dev.
+   Test owner and receptionist in separate browser profiles. Use dummy data only.
+
+NEW EMPTY TEST DATABASE ONLY:
+   FRESH-TEST-SETUP-ALL.sql combines the base and all five V3 migrations in one transaction.
+   Do not use on your already initialized test database, or on production. It refuses
+   existing base tables. The backend and hash script are pinned to the current test project;
+   a different project requires a reviewed update of those guards. Keep the demo passwords
+   privately before running node --env-file=.env.local scripts/hash-test-passwords.mjs --confirm-test.
+
+INCLUDED: existing owner dashboard and shared staff view, fee/discount and admission/photo
+approval, initial payment, pending seat reservation, own collection summary, cash handover,
+role checks, private layouts, strict password hashing, 24-hour sessions, receipt code.
+
+NOT COMPLETED: transactional re-admission, student edit and seat/shift change approvals,
+inquiry and locker staff permissions, attendance, full daily closing, push notifications,
+request correction and automatic refunds. Older notes describe the state of individual
+patches; use this file for current installation instructions.
+
+Validation: merged snapshot syntax checks only (see VALIDATION.txt). Full dependency install,
+TypeScript type-check/build, SQL execution, real API and mobile tests still required.
+Do not push or deploy to production. Never share private keys or real student data.
